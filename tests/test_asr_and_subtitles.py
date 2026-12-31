@@ -1145,6 +1145,142 @@ def test_sparse_slot_sampler_matches_dense_reference_bit_for_bit() -> None:
         seen_mask[sparse_tok] = True
 
 
+def test_sparse_slot_sampler_in_place_and_decoupled_ubatch() -> None:
+    from asr.moss_ggml_engine import (
+        DEFAULT_ASR_N_BATCH,
+        DEFAULT_ASR_N_UBATCH,
+        LlamaContextParams,
+        MossGgmlEngine,
+        SparseSlotSampler,
+    )
+
+    rng = np.random.default_rng(7)
+    n_vocab = 1024
+    exempt = np.zeros(n_vocab, dtype=bool)
+    exempt[[0, 1, 2]] = True
+    s_copy = SparseSlotSampler([3, 5, 8], exempt, rep_pen=1.10, win=16, min_cnt=3, rec_pen=0.60)
+    s_fast = SparseSlotSampler([3, 5, 8], exempt, rep_pen=1.10, win=16, min_cnt=3, rec_pen=0.60)
+
+    for _ in range(40):
+        raw = rng.normal(0.0, 2.0, size=n_vocab).astype(np.float32)
+        raw_orig = raw.copy()
+        raw_mut = raw.copy()
+        tok_copy = s_copy.sample_next(raw, in_place=False)
+        assert np.array_equal(raw, raw_orig), "in_place=False must not mutate caller logits"
+        tok_fast = s_fast.sample_next(raw_mut, in_place=True)
+        assert tok_fast == tok_copy
+        s_copy.record(tok_copy)
+        s_fast.record(tok_fast)
+
+    # Verify _init_context decouples logical n_batch (2560) from physical n_ubatch (1024).
+    eng = MossGgmlEngine.__new__(MossGgmlEngine)
+    eng.batch_ext = None
+    eng.ctx = None
+    eng.model = ctypes.c_void_p(1)
+    eng.n_batch = DEFAULT_ASR_N_BATCH
+    eng.n_ubatch = DEFAULT_ASR_N_UBATCH
+    seen_cp: list[tuple[int, int]] = []
+
+    class _FakeLlama:
+        def llama_context_default_params(self) -> LlamaContextParams:
+            return LlamaContextParams()
+
+        def llama_init_from_model(self, _m: object, cp: LlamaContextParams) -> object:
+            seen_cp.append((int(cp.n_batch), int(cp.n_ubatch)))
+            return ctypes.c_void_p(123)
+
+        def llama_batch_ext_init(self, _ctx: object) -> object:
+            return ctypes.c_void_p(456)
+
+        def llama_batch_ext_free(self, _batch: object) -> None:
+            return None
+
+        def llama_free(self, _ctx: object) -> None:
+            return None
+
+    eng.l = _FakeLlama()  # type: ignore[assignment]
+    eng._init_context(8192, n_seq_max=1, kv_unified=False)
+    assert seen_cp == [(2560, 1024)]
+    eng.n_batch = 512
+    eng._init_context(8192, n_seq_max=1, kv_unified=False)
+    assert seen_cp[-1] == (512, 512)
+
+
+def test_transcribe_batch_background_mel_prefetch_and_oversized_skip() -> None:
+    from asr.moss_ggml_engine import MossBatchItem, MossDecodeOutput, MossGgmlEngine
+
+    eng = MossGgmlEngine.__new__(MossGgmlEngine)
+    eng.n_vocab = 16
+    eng.n_embd = 4
+    eng.n_batch = 2560
+    eng.n_ubatch = 1024
+    eng.max_n_ctx = 4096
+    eng.base_n_seq_max = 2
+    eng.base_kv_unified = True
+    eng.base_n_ctx = 2048
+    eng.n_seq_max = 2
+    eng.kv_unified = True
+    eng.n_ctx = 2048
+    eng.ctx = ctypes.c_void_p(1)
+    eng.batch_ext = ctypes.c_void_p(2)
+    eng.model = ctypes.c_void_p(3)
+    eng.vocab = ctypes.c_void_p(4)
+    eng.digit_token_ids = {str(d): d + 1 for d in range(10)}
+    eng.exempt_mask = np.zeros(eng.n_vocab, dtype=bool)
+    eng.exempt_mask[0] = True
+
+    mel_calls: list[tuple[tuple[int, ...], list[int]]] = []
+
+    class _PrefetchEncoder:
+        digit_embd = None
+
+        def encode_from_mels(self, mels: np.ndarray, token_lengths: list[int]) -> np.ndarray:
+            mel_calls.append((tuple(mels.shape), list(token_lengths)))
+            return np.ones((max(1, sum(token_lengths)), 4), dtype=np.float32)
+
+    class _DummyLlama:
+        def llama_get_memory(self, _ctx: object) -> object:
+            return ctypes.c_void_p(9)
+
+        def llama_memory_clear(self, _mem: object, _data: bool) -> None:
+            return None
+
+        def llama_memory_seq_rm(self, _mem: object, _sid: int, _p0: int, _p1: int) -> bool:
+            return True
+
+        def llama_vocab_is_eog(self, _vocab: object, tok: int) -> bool:
+            return int(tok) == 0
+
+    eng.encoder = _PrefetchEncoder()  # type: ignore[assignment]
+    eng.l = _DummyLlama()  # type: ignore[assignment]
+    eng._tokenize_prompt_wrapper = lambda _p: ([1, 2], [3, 4])  # type: ignore[method-assign]
+
+    def _fake_prefill(_sid: int, *_args: object, **_kw: object) -> tuple[np.ndarray, int]:
+        logits = np.full(eng.n_vocab, -1.0, dtype=np.float32)
+        logits[0] = 5.0  # Immediate EOG
+        return logits, 16
+
+    serial_ids: list[int] = []
+
+    def _fake_serial(audio: np.ndarray, _p: str, **_kw: object) -> MossDecodeOutput:
+        serial_ids.append(len(audio))
+        return MossDecodeOutput("serial", [5], 16, 1, False, 0.0, 0.0, 0.0, False)
+
+    eng._prefill_prepared_seq = _fake_prefill  # type: ignore[method-assign]
+    eng.transcribe = _fake_serial  # type: ignore[method-assign]
+
+    items = [
+        MossBatchItem(item_id=0, prompt="p", max_new_tokens=200, audio_16k=np.zeros(16000, dtype=np.float32)),
+        MossBatchItem(item_id=1, prompt="p", max_new_tokens=200, audio_loader=lambda: np.zeros(24000, dtype=np.float32)),
+        MossBatchItem(item_id=2, prompt="p", max_new_tokens=2500, audio_16k=np.zeros(16000, dtype=np.float32)),
+    ]
+    out = eng.transcribe_batch(items)
+    assert len(mel_calls) == 2
+    assert mel_calls[0][0] == (1, 80, 3000) and mel_calls[1][0] == (1, 80, 3000)
+    assert serial_ids == [16000]
+    assert out[0].text == "" and out[1].text == "" and out[2].text == "serial"
+
+
 def test_plan_asr_concurrency_and_settings_bounds(tmp_path: Path) -> None:
     from asr.moss_ggml_engine import compute_moss_pool_ctx, plan_asr_concurrency
     from core.gpu import GpuDeviceInfo
