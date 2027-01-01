@@ -50,7 +50,7 @@ LLAMA_SPLIT_MODE_NONE = 0
 
 DEFAULT_BASE_N_CTX = 8192
 MAX_SAFE_N_CTX = 32768
-DEFAULT_ASR_N_BATCH = 2560
+DEFAULT_ASR_N_BATCH = 1024
 DEFAULT_ASR_N_UBATCH = 1024
 DEFAULT_ASR_MAX_AUTO_PARALLEL = 6
 DEFAULT_ASR_MAX_MANUAL_PARALLEL = 8
@@ -1915,7 +1915,7 @@ class MossGgmlEngine:
         use_mel_prefetch = hasattr(self.encoder, "encode_from_mels") and len(items) > 1
         mel_lookahead = min(len(items), max(4, self.n_seq_max + 2))
         mel_pool: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=min(4, mel_lookahead)) if use_mel_prefetch else None
+            ThreadPoolExecutor(max_workers=min(2, mel_lookahead)) if use_mel_prefetch else None
         )
         mel_queue: deque[tuple[MossBatchItem, list[int], list[int], int, Any]] = deque()
 
@@ -1970,6 +1970,47 @@ class MossGgmlEngine:
                 )
                 mel_queue.append((it, before_ids, after_ids, max_new, fut))
 
+        def _build_prepared_item(
+            item: MossBatchItem,
+            before_ids: list[int],
+            after_ids: list[int],
+            max_new: int,
+            audio_embeds: np.ndarray,
+            encode_s: float,
+        ) -> _PreparedItem | None:
+            merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
+            audio_span_len = (
+                int(merged_audio.shape[0])
+                if merged_audio is not None
+                else sum(
+                    int(val.shape[0]) if kind == "embd" else len(val)
+                    for kind, val in fallback_segments
+                )
+            )
+            prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
+            needed_ctx = prompt_tokens + max_new + 64
+            if needed_ctx > self.max_n_ctx:
+                raise RuntimeError(
+                    f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
+                )
+            if needed_ctx > per_seq_limit:
+                oversized.append(item)
+                return None
+            prompt_seen = self._collect_prompt_seen(
+                before_ids, after_ids, int(audio_embeds.shape[0])
+            )
+            return _PreparedItem(
+                item=item,
+                before_ids=before_ids,
+                after_ids=after_ids,
+                merged_audio=merged_audio,
+                fallback_segments=fallback_segments,
+                prompt_seen=prompt_seen,
+                needed_ctx=needed_ctx,
+                max_new=max_new,
+                encode_s=encode_s,
+            )
+
         def _prepare_next() -> _PreparedItem | None:
             nonlocal prepared_head
             if prepared_head is not None:
@@ -1987,39 +2028,12 @@ class MossGgmlEngine:
                     t0 = time.perf_counter()
                     audio_embeds = self.encoder.encode_from_mels(mels, token_lengths)
                     encode_s = time.perf_counter() - t0
-                    merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
-                    audio_span_len = (
-                        int(merged_audio.shape[0])
-                        if merged_audio is not None
-                        else sum(
-                            int(val.shape[0]) if kind == "embd" else len(val)
-                            for kind, val in fallback_segments
-                        )
+                    built = _build_prepared_item(
+                        item, before_ids, after_ids, max_new, audio_embeds, encode_s
                     )
-                    prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
-                    needed_ctx = prompt_tokens + max_new + 64
-                    if needed_ctx > self.max_n_ctx:
-                        raise RuntimeError(
-                            f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
-                        )
-                    if needed_ctx > per_seq_limit:
-                        oversized.append(item)
-                        continue
-                    prompt_seen = self._collect_prompt_seen(
-                        before_ids, after_ids, int(audio_embeds.shape[0])
-                    )
-                    prepared_head = _PreparedItem(
-                        item=item,
-                        before_ids=before_ids,
-                        after_ids=after_ids,
-                        merged_audio=merged_audio,
-                        fallback_segments=fallback_segments,
-                        prompt_seen=prompt_seen,
-                        needed_ctx=needed_ctx,
-                        max_new=max_new,
-                        encode_s=encode_s,
-                    )
-                    return prepared_head
+                    if built is not None:
+                        prepared_head = built
+                        return prepared_head
                 return None
 
             while pending:
@@ -2045,39 +2059,12 @@ class MossGgmlEngine:
                 t0 = time.perf_counter()
                 audio_embeds = self.encoder.encode_audio(audio)
                 encode_s = time.perf_counter() - t0
-                merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
-                audio_span_len = (
-                    int(merged_audio.shape[0])
-                    if merged_audio is not None
-                    else sum(
-                        int(val.shape[0]) if kind == "embd" else len(val)
-                        for kind, val in fallback_segments
-                    )
+                built = _build_prepared_item(
+                    item, before_ids, after_ids, max_new, audio_embeds, encode_s
                 )
-                prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
-                needed_ctx = prompt_tokens + max_new + 64
-                if needed_ctx > self.max_n_ctx:
-                    raise RuntimeError(
-                        f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
-                    )
-                if needed_ctx > per_seq_limit:
-                    oversized.append(item)
-                    continue
-                prompt_seen = self._collect_prompt_seen(
-                    before_ids, after_ids, int(audio_embeds.shape[0])
-                )
-                prepared_head = _PreparedItem(
-                    item=item,
-                    before_ids=before_ids,
-                    after_ids=after_ids,
-                    merged_audio=merged_audio,
-                    fallback_segments=fallback_segments,
-                    prompt_seen=prompt_seen,
-                    needed_ctx=needed_ctx,
-                    max_new=max_new,
-                    encode_s=encode_s,
-                )
-                return prepared_head
+                if built is not None:
+                    prepared_head = built
+                    return prepared_head
             return None
 
         def _fill_free_slots() -> None:
@@ -2171,6 +2158,7 @@ class MossGgmlEngine:
                 )
 
         l = self.l
+        batch_failed = False
         try:
             _fill_free_slots()
             while active:
@@ -2256,9 +2244,12 @@ class MossGgmlEngine:
                         )
                     if pending or mel_queue or prepared_head is not None:
                         _fill_free_slots()
+        except BaseException:
+            batch_failed = True
+            raise
         finally:
             if mel_pool is not None:
-                mel_pool.shutdown(wait=False, cancel_futures=True)
+                mel_pool.shutdown(wait=not batch_failed, cancel_futures=True)
             if self.ctx:
                 self.l.llama_memory_clear(self.l.llama_get_memory(self.ctx), True)
 

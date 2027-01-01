@@ -1172,7 +1172,7 @@ def test_sparse_slot_sampler_in_place_and_decoupled_ubatch() -> None:
         s_copy.record(tok_copy)
         s_fast.record(tok_fast)
 
-    # Verify _init_context decouples logical n_batch (2560) from physical n_ubatch (1024).
+    # Verify _init_context defaults (1024/1024 on b12977) and decouples logical n_batch > physical n_ubatch cleanly.
     eng = MossGgmlEngine.__new__(MossGgmlEngine)
     eng.batch_ext = None
     eng.ctx = None
@@ -1200,7 +1200,10 @@ def test_sparse_slot_sampler_in_place_and_decoupled_ubatch() -> None:
 
     eng.l = _FakeLlama()  # type: ignore[assignment]
     eng._init_context(8192, n_seq_max=1, kv_unified=False)
-    assert seen_cp == [(2560, 1024)]
+    assert seen_cp == [(1024, 1024)]
+    eng.n_batch = 2560
+    eng._init_context(8192, n_seq_max=1, kv_unified=False)
+    assert seen_cp[-1] == (2560, 1024)
     eng.n_batch = 512
     eng._init_context(8192, n_seq_max=1, kv_unified=False)
     assert seen_cp[-1] == (512, 512)
@@ -1279,6 +1282,132 @@ def test_transcribe_batch_background_mel_prefetch_and_oversized_skip() -> None:
     assert mel_calls[0][0] == (1, 80, 3000) and mel_calls[1][0] == (1, 80, 3000)
     assert serial_ids == [16000]
     assert out[0].text == "" and out[1].text == "" and out[2].text == "serial"
+
+    # Exception in audio_loader aborts batch cleanly without hanging mel_pool shutdown.
+    bad_items = [
+        MossBatchItem(item_id=0, prompt="p", max_new_tokens=200, audio_loader=lambda: (_ for _ in ()).throw(RuntimeError("io boom"))),
+        MossBatchItem(item_id=1, prompt="p", max_new_tokens=200, audio_16k=np.zeros(16000, dtype=np.float32)),
+    ]
+    with pytest.raises(RuntimeError, match="io boom"):
+        eng.transcribe_batch(bad_items)
+
+
+def test_whisper_cached_graph_lifecycle_errors_and_idempotent_close() -> None:
+    from asr.moss_ggml_engine import GGML_STATUS_SUCCESS, MossAudioEncoderGgml
+
+    events: list[str] = []
+
+    class _FakeGgmlBase:
+        def __init__(self, *, fail_alloc: bool = False, compute_status: int = GGML_STATUS_SUCCESS) -> None:
+            self.fail_alloc = fail_alloc
+            self.compute_status = compute_status
+            self.init_count = 0
+            self.galloc_new_count = 0
+            self.galloc_free_count = 0
+            self.free_count = 0
+
+        def ggml_tensor_overhead(self) -> int:
+            return 64
+
+        def ggml_graph_overhead_custom(self, _n: int, _g: bool) -> int:
+            return 1024
+
+        def ggml_init(self, _p: object) -> object:
+            self.init_count += 1
+            events.append("init")
+            return ctypes.c_void_p(100 + self.init_count)
+
+        def ggml_new_graph_custom(self, _c: object, _n: int, _g: bool) -> object:
+            return ctypes.c_void_p(200)
+
+        def ggml_new_tensor_2d(self, *_a: object) -> object:
+            return ctypes.c_void_p(300)
+
+        def ggml_set_input(self, _t: object) -> None:
+            return None
+
+        def ggml_set_output(self, _t: object) -> None:
+            return None
+
+        def ggml_build_forward_expand(self, *_a: object) -> None:
+            return None
+
+        def ggml_gallocr_new(self, _buft: object) -> object:
+            self.galloc_new_count += 1
+            events.append("galloc_new")
+            return ctypes.c_void_p(400 + self.galloc_new_count)
+
+        def ggml_gallocr_alloc_graph(self, *_a: object) -> bool:
+            return not self.fail_alloc
+
+        def ggml_gallocr_free(self, _g: object) -> None:
+            self.galloc_free_count += 1
+            events.append("galloc_free")
+
+        def ggml_free(self, _c: object) -> None:
+            self.free_count += 1
+            events.append("free")
+
+        def ggml_backend_tensor_set(self, *_a: object) -> None:
+            return None
+
+        def ggml_backend_tensor_get(self, *_a: object) -> None:
+            return None
+
+        def ggml_backend_graph_compute(self, *_a: object) -> int:
+            return self.compute_status
+
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *_a, **_kw: ctypes.c_void_p(301)
+
+    def _make_enc(fake_b: _FakeGgmlBase) -> MossAudioEncoderGgml:
+        enc = MossAudioEncoderGgml.__new__(MossAudioEncoderGgml)
+        enc.b = fake_b  # type: ignore[assignment]
+        enc.backend = ctypes.c_void_p(1)
+        enc.buft = ctypes.c_void_p(2)
+        enc.n_mel = 80
+        enc.n_embd = 8
+        enc.n_layers = 0
+        enc.n_head = 1
+        enc.d_head = 8
+        enc.ln_eps = 1e-5
+        enc._whisper_cached_graph = None
+        enc.vq_galloc = None
+        enc.weights_buf = None
+        enc.weights_ctx = None
+        enc.gguf_ctx = None
+        enc._w = lambda _name: ctypes.c_void_p(500)  # type: ignore[method-assign]
+        return enc
+
+    mel = np.zeros((80, 3000), dtype=np.float32)
+
+    # 1. Allocation failure releases galloc & gctx immediately and never leaves broken cache.
+    b_oom = _FakeGgmlBase(fail_alloc=True)
+    enc_oom = _make_enc(b_oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        enc_oom.encode_whisper_chunk(mel)
+    assert enc_oom._whisper_cached_graph is None
+    assert b_oom.galloc_free_count == 1 and b_oom.free_count == 1
+
+    # 2. Normal reuse builds once across multiple chunks, then idempotent double close() frees once.
+    b_ok = _FakeGgmlBase()
+    enc_ok = _make_enc(b_ok)
+    out1 = enc_ok.encode_whisper_chunk(mel)
+    out2 = enc_ok.encode_whisper_chunk(mel)
+    assert out1.shape == (1500, 8) and out2.shape == (1500, 8)
+    assert b_ok.init_count == 1 and b_ok.galloc_new_count == 1
+    enc_ok.close()
+    enc_ok.close()
+    assert enc_ok._whisper_cached_graph is None
+    assert b_ok.galloc_free_count == 1 and b_ok.free_count == 1
+
+    # 3. Compute failure propagates cleanly while keeping resources safely releasable on close().
+    b_err = _FakeGgmlBase(compute_status=-1)
+    enc_err = _make_enc(b_err)
+    with pytest.raises(RuntimeError, match="graph compute failed"):
+        enc_err.encode_whisper_chunk(mel)
+    enc_err.close()
+    assert b_err.galloc_free_count == 1 and b_err.free_count == 1
 
 
 def test_plan_asr_concurrency_and_settings_bounds(tmp_path: Path) -> None:
