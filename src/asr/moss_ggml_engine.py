@@ -18,6 +18,7 @@ import re
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -49,6 +50,8 @@ LLAMA_SPLIT_MODE_NONE = 0
 
 DEFAULT_BASE_N_CTX = 8192
 MAX_SAFE_N_CTX = 32768
+DEFAULT_ASR_N_BATCH = 1024
+DEFAULT_ASR_N_UBATCH = 1024
 DEFAULT_ASR_MAX_AUTO_PARALLEL = 6
 DEFAULT_ASR_MAX_MANUAL_PARALLEL = 8
 DEFAULT_ASR_UNIFIED_SLOT_CTX = 6144
@@ -609,7 +612,7 @@ class MossAudioEncoderGgml:
         self.gguf_ctx = None
         self.weights_ctx = None
         self.weights_buf = None
-        self.whisper_galloc = None
+        self._whisper_cached_graph: tuple[Any, Any, Any, Any, Any] | None = None
         self.vq_galloc = None
         self.digit_embd: np.ndarray | None = None
 
@@ -745,9 +748,8 @@ class MossAudioEncoderGgml:
                 self.b.ggml_backend_tensor_set(t_ptr, raw, 0, t_size)
 
         self.b.ggml_backend_synchronize(self.backend)
-        self.whisper_galloc = self.b.ggml_gallocr_new(self.buft)
         self.vq_galloc = self.b.ggml_gallocr_new(self.buft)
-        if not self.whisper_galloc or not self.vq_galloc:
+        if not self.vq_galloc:
             raise RuntimeError("无法分配 ggml 音频编码图内存分配器（ggml_gallocr_new 返回 NULL）")
 
     def _w(self, name: str) -> ctypes.c_void_p:
@@ -756,12 +758,12 @@ class MossAudioEncoderGgml:
             raise KeyError(f"Tensor {name!r} not found in mmproj GGUF")
         return t
 
-    def encode_whisper_chunk(self, mel_80x3000: np.ndarray) -> np.ndarray:
-        b = self.b
-        mel = np.ascontiguousarray(mel_80x3000, dtype=np.float32)
-        if mel.shape != (self.n_mel, 3000):
-            raise ValueError(f"Expected mel shape ({self.n_mel}, 3000), got {mel.shape}")
+    def _get_whisper_graph(self) -> tuple[Any, Any, Any, Any, Any]:
+        """Build and cache the fixed-shape B=1 Whisper compute graph with its own gallocr."""
+        if self._whisper_cached_graph is not None:
+            return self._whisper_cached_graph
 
+        b = self.b
         max_nodes = 4096
         buf_size = (
             b.ggml_tensor_overhead() * max_nodes
@@ -772,6 +774,7 @@ class MossAudioEncoderGgml:
         )
         if not gctx:
             raise RuntimeError("ggml_init failed for Whisper encoder graph")
+        galloc = None
         try:
             gf = b.ggml_new_graph_custom(gctx, max_nodes, False)
             inp = b.ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 3000, self.n_mel)
@@ -863,19 +866,32 @@ class MossAudioEncoderGgml:
             b.ggml_set_output(cur)
             b.ggml_build_forward_expand(gf, cur)
 
-            if not b.ggml_gallocr_alloc_graph(self.whisper_galloc, gf):
+            galloc = b.ggml_gallocr_new(self.buft)
+            if not galloc or not b.ggml_gallocr_alloc_graph(galloc, gf):
                 raise RuntimeError("GPU out of memory allocating Whisper encoder compute graph")
-
-            b.ggml_backend_tensor_set(inp, mel.ctypes.data, 0, mel.nbytes)
-            status = b.ggml_backend_graph_compute(self.backend, gf)
-            if status != GGML_STATUS_SUCCESS:
-                raise RuntimeError(f"Whisper encoder GPU graph compute failed (status={status})")
-
-            out = np.empty((n_pos, self.n_embd), dtype=np.float32)
-            b.ggml_backend_tensor_get(cur, out.ctypes.data, 0, out.nbytes)
-            return out
-        finally:
+            self._whisper_cached_graph = (gctx, gf, inp, cur, galloc)
+            return self._whisper_cached_graph
+        except BaseException:
+            if galloc:
+                b.ggml_gallocr_free(galloc)
             b.ggml_free(gctx)
+            raise
+
+    def encode_whisper_chunk(self, mel_80x3000: np.ndarray) -> np.ndarray:
+        b = self.b
+        mel = np.ascontiguousarray(mel_80x3000, dtype=np.float32)
+        if mel.shape != (self.n_mel, 3000):
+            raise ValueError(f"Expected mel shape ({self.n_mel}, 3000), got {mel.shape}")
+
+        _gctx, gf, inp, cur, _galloc = self._get_whisper_graph()
+        b.ggml_backend_tensor_set(inp, mel.ctypes.data, 0, mel.nbytes)
+        status = b.ggml_backend_graph_compute(self.backend, gf)
+        if status != GGML_STATUS_SUCCESS:
+            raise RuntimeError(f"Whisper encoder GPU graph compute failed (status={status})")
+
+        out = np.empty((1500, self.n_embd), dtype=np.float32)
+        b.ggml_backend_tensor_get(cur, out.ctypes.data, 0, out.nbytes)
+        return out
 
     def run_vq_adaptor(self, merged_features: np.ndarray) -> np.ndarray:
         b = self.b
@@ -934,8 +950,7 @@ class MossAudioEncoderGgml:
         finally:
             b.ggml_free(gctx)
 
-    def encode_audio(self, audio_16k: np.ndarray) -> np.ndarray:
-        mels, token_lengths = extract_moss_mel_chunks(audio_16k)
+    def encode_from_mels(self, mels: np.ndarray, token_lengths: list[int]) -> np.ndarray:
         parts = []
         for idx, tlen in enumerate(token_lengths):
             enc_out = self.encode_whisper_chunk(mels[idx])
@@ -947,10 +962,18 @@ class MossAudioEncoderGgml:
         )
         return self.run_vq_adaptor(merged)
 
+    def encode_audio(self, audio_16k: np.ndarray) -> np.ndarray:
+        mels, token_lengths = extract_moss_mel_chunks(audio_16k)
+        return self.encode_from_mels(mels, token_lengths)
+
     def close(self) -> None:
-        if self.whisper_galloc:
-            self.b.ggml_gallocr_free(self.whisper_galloc)
-            self.whisper_galloc = None
+        if self._whisper_cached_graph is not None:
+            gctx, _gf, _inp, _cur, galloc = self._whisper_cached_graph
+            self._whisper_cached_graph = None
+            if galloc:
+                self.b.ggml_gallocr_free(galloc)
+            if gctx:
+                self.b.ggml_free(gctx)
         if self.vq_galloc:
             self.b.ggml_gallocr_free(self.vq_galloc)
             self.vq_galloc = None
@@ -1139,13 +1162,23 @@ class SparseSlotSampler:
             int(t) for t in prompt_seen if 0 <= int(t) < self.n_vocab
         }
         self.seen_list: list[int] = list(self.seen_set)
+        self._seen_arr: np.ndarray | None = (
+            np.array(self.seen_list, dtype=np.intp) if self.seen_list else None
+        )
+        self._seen_dirty: bool = False
         self.recent_q: deque[int] = deque()
         self.recent_counts: Counter[int] = Counter()
 
-    def sample_next(self, logits: np.ndarray) -> int:
-        scores = np.array(logits, dtype=np.float32, copy=True)
+    def sample_next(self, logits: np.ndarray, *, in_place: bool = False) -> int:
+        if in_place and logits.dtype == np.float32 and logits.flags.writeable:
+            scores = logits
+        else:
+            scores = np.array(logits, dtype=np.float32, copy=True)
         if self.rep_pen > 1.0 and self.seen_list:
-            idx = np.fromiter(self.seen_list, dtype=np.intp, count=len(self.seen_list))
+            if self._seen_dirty or self._seen_arr is None:
+                self._seen_arr = np.array(self.seen_list, dtype=np.intp)
+                self._seen_dirty = False
+            idx = self._seen_arr
             vals = scores[idx]
             scores[idx] = np.where(vals < 0.0, vals * self.rep_pen, vals / self.rep_pen)
 
@@ -1162,6 +1195,7 @@ class SparseSlotSampler:
         if 0 <= tid < self.n_vocab and tid not in self.seen_set:
             self.seen_set.add(tid)
             self.seen_list.append(tid)
+            self._seen_dirty = True
         if self.win > 0 and 0 <= tid < self.n_vocab:
             self.recent_q.append(tid)
             self.recent_counts[tid] += 1
@@ -1210,7 +1244,8 @@ class MossGgmlEngine:
         model_path: Path,
         mmproj_path: Path,
         n_ctx: int = DEFAULT_BASE_N_CTX,
-        n_batch: int = 1024,
+        n_batch: int = DEFAULT_ASR_N_BATCH,
+        n_ubatch: int = DEFAULT_ASR_N_UBATCH,
         n_seq_max: int = 1,
         kv_unified: bool = False,
         auto_fallback_parallel: bool = False,
@@ -1240,6 +1275,7 @@ class MossGgmlEngine:
         self.kv_unified = self.base_kv_unified
         self.n_ctx = self.base_n_ctx
         self.n_batch = int(n_batch)
+        self.n_ubatch = min(self.n_batch, max(256, int(n_ubatch)))
 
         try:
             self.encoder = MossAudioEncoderGgml(
@@ -1349,7 +1385,8 @@ class MossGgmlEngine:
         cp = self.l.llama_context_default_params()
         cp.n_ctx = int(n_ctx)
         cp.n_batch = int(self.n_batch)
-        cp.n_ubatch = int(self.n_batch)
+        ubatch_cap = int(getattr(self, "n_ubatch", DEFAULT_ASR_N_UBATCH))
+        cp.n_ubatch = min(cp.n_batch, max(1, ubatch_cap))
         cp.n_seq_max = seq_max
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
         cp.type_k = GGML_TYPE_F16
@@ -1724,7 +1761,7 @@ class MossGgmlEngine:
         loop_detected = False
         max_new = max(1, int(max_new_tokens))
         for _step in range(max_new):
-            next_tok = sampler.sample_next(logits)
+            next_tok = sampler.sample_next(logits, in_place=True)
             if self.l.llama_vocab_is_eog(self.vocab, next_tok):
                 hit_eog = True
                 break
@@ -1875,10 +1912,130 @@ class MossGgmlEngine:
             if on_item_done is not None:
                 on_item_done(item_id, out)
 
+        use_mel_prefetch = hasattr(self.encoder, "encode_from_mels") and len(items) > 1
+        mel_lookahead = min(len(items), max(4, self.n_seq_max + 2))
+        mel_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=min(2, mel_lookahead)) if use_mel_prefetch else None
+        )
+        mel_queue: deque[tuple[MossBatchItem, list[int], list[int], int, Any]] = deque()
+
+        def _estimate_needed_ctx(
+            n_samples: int, before_len: int, after_len: int, max_new: int
+        ) -> int:
+            if n_samples <= 0:
+                return 0
+            est_audio = sum(
+                compute_audio_token_length(min(WHISPER_N_SAMPLES, n_samples - s))
+                for s in range(0, n_samples, WHISPER_N_SAMPLES)
+            )
+            est_markers = sum(
+                len(str(sec))
+                for sec in range(
+                    _TIME_MARKER_EVERY_SECONDS,
+                    int(est_audio / _AUDIO_TOKENS_PER_SECOND) + 1,
+                    _TIME_MARKER_EVERY_SECONDS,
+                )
+            )
+            return before_len + est_audio + est_markers + after_len + max_new + 64
+
+        def _load_and_extract_mel(
+            item: MossBatchItem, before_len: int, after_len: int, max_new: int
+        ) -> tuple[str, Any]:
+            if item.audio_16k is not None:
+                audio = item.audio_16k
+            elif item.audio_loader is not None:
+                audio = item.audio_loader()
+            else:
+                raise ValueError(f"MossBatchItem({item.item_id}) missing audio_16k and audio_loader")
+            n_samples = int(np.asarray(audio).size)
+            est_needed = _estimate_needed_ctx(n_samples, before_len, after_len, max_new)
+            if est_needed > self.max_n_ctx:
+                raise RuntimeError(
+                    f"MOSS chunk context ({est_needed} tokens) exceeds model max context ({self.max_n_ctx})"
+                )
+            if est_needed > per_seq_limit:
+                return ("oversized", None)
+            mels, token_lengths = extract_moss_mel_chunks(audio)
+            return ("ok", (mels, token_lengths))
+
+        def _top_up_mel_prefetch() -> None:
+            if mel_pool is None:
+                return
+            while pending and len(mel_queue) < mel_lookahead:
+                it = pending.popleft()
+                before_ids, after_ids = _get_prompt_ids(it.prompt)
+                max_new = max(1, int(it.max_new_tokens))
+                fut = mel_pool.submit(
+                    _load_and_extract_mel, it, len(before_ids), len(after_ids), max_new
+                )
+                mel_queue.append((it, before_ids, after_ids, max_new, fut))
+
+        def _build_prepared_item(
+            item: MossBatchItem,
+            before_ids: list[int],
+            after_ids: list[int],
+            max_new: int,
+            audio_embeds: np.ndarray,
+            encode_s: float,
+        ) -> _PreparedItem | None:
+            merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
+            audio_span_len = (
+                int(merged_audio.shape[0])
+                if merged_audio is not None
+                else sum(
+                    int(val.shape[0]) if kind == "embd" else len(val)
+                    for kind, val in fallback_segments
+                )
+            )
+            prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
+            needed_ctx = prompt_tokens + max_new + 64
+            if needed_ctx > self.max_n_ctx:
+                raise RuntimeError(
+                    f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
+                )
+            if needed_ctx > per_seq_limit:
+                oversized.append(item)
+                return None
+            prompt_seen = self._collect_prompt_seen(
+                before_ids, after_ids, int(audio_embeds.shape[0])
+            )
+            return _PreparedItem(
+                item=item,
+                before_ids=before_ids,
+                after_ids=after_ids,
+                merged_audio=merged_audio,
+                fallback_segments=fallback_segments,
+                prompt_seen=prompt_seen,
+                needed_ctx=needed_ctx,
+                max_new=max_new,
+                encode_s=encode_s,
+            )
+
         def _prepare_next() -> _PreparedItem | None:
             nonlocal prepared_head
             if prepared_head is not None:
                 return prepared_head
+            if mel_pool is not None:
+                _top_up_mel_prefetch()
+                while mel_queue:
+                    item, before_ids, after_ids, max_new, fut = mel_queue.popleft()
+                    _top_up_mel_prefetch()
+                    status, payload = fut.result()
+                    if status == "oversized":
+                        oversized.append(item)
+                        continue
+                    mels, token_lengths = payload
+                    t0 = time.perf_counter()
+                    audio_embeds = self.encoder.encode_from_mels(mels, token_lengths)
+                    encode_s = time.perf_counter() - t0
+                    built = _build_prepared_item(
+                        item, before_ids, after_ids, max_new, audio_embeds, encode_s
+                    )
+                    if built is not None:
+                        prepared_head = built
+                        return prepared_head
+                return None
+
             while pending:
                 item = pending.popleft()
                 if item.audio_16k is not None:
@@ -1890,64 +2047,24 @@ class MossGgmlEngine:
                 before_ids, after_ids = _get_prompt_ids(item.prompt)
                 max_new = max(1, int(item.max_new_tokens))
                 n_samples = int(np.asarray(audio).size)
-                if n_samples > 0:
-                    est_audio = sum(
-                        compute_audio_token_length(min(WHISPER_N_SAMPLES, n_samples - s))
-                        for s in range(0, n_samples, WHISPER_N_SAMPLES)
+                est_needed = _estimate_needed_ctx(n_samples, len(before_ids), len(after_ids), max_new)
+                if est_needed > self.max_n_ctx:
+                    raise RuntimeError(
+                        f"MOSS chunk context ({est_needed} tokens) exceeds model max context ({self.max_n_ctx})"
                     )
-                    est_markers = sum(
-                        len(str(sec))
-                        for sec in range(
-                            _TIME_MARKER_EVERY_SECONDS,
-                            int(est_audio / _AUDIO_TOKENS_PER_SECOND) + 1,
-                            _TIME_MARKER_EVERY_SECONDS,
-                        )
-                    )
-                    est_needed = len(before_ids) + est_audio + est_markers + len(after_ids) + max_new + 64
-                    if est_needed > self.max_n_ctx:
-                        raise RuntimeError(
-                            f"MOSS chunk context ({est_needed} tokens) exceeds model max context ({self.max_n_ctx})"
-                        )
-                    if est_needed > per_seq_limit:
-                        # Avoid running GPU Whisper encoder before deferring oversized chunks to serial decode.
-                        oversized.append(item)
-                        continue
+                if est_needed > per_seq_limit:
+                    # Avoid running GPU Whisper encoder before deferring oversized chunks to serial decode.
+                    oversized.append(item)
+                    continue
                 t0 = time.perf_counter()
                 audio_embeds = self.encoder.encode_audio(audio)
                 encode_s = time.perf_counter() - t0
-                merged_audio, fallback_segments = self._interleave_audio_and_markers(audio_embeds)
-                audio_span_len = (
-                    int(merged_audio.shape[0])
-                    if merged_audio is not None
-                    else sum(
-                        int(val.shape[0]) if kind == "embd" else len(val)
-                        for kind, val in fallback_segments
-                    )
+                built = _build_prepared_item(
+                    item, before_ids, after_ids, max_new, audio_embeds, encode_s
                 )
-                prompt_tokens = len(before_ids) + audio_span_len + len(after_ids)
-                needed_ctx = prompt_tokens + max_new + 64
-                if needed_ctx > self.max_n_ctx:
-                    raise RuntimeError(
-                        f"MOSS chunk context ({needed_ctx} tokens) exceeds model max context ({self.max_n_ctx})"
-                    )
-                if needed_ctx > per_seq_limit:
-                    oversized.append(item)
-                    continue
-                prompt_seen = self._collect_prompt_seen(
-                    before_ids, after_ids, int(audio_embeds.shape[0])
-                )
-                prepared_head = _PreparedItem(
-                    item=item,
-                    before_ids=before_ids,
-                    after_ids=after_ids,
-                    merged_audio=merged_audio,
-                    fallback_segments=fallback_segments,
-                    prompt_seen=prompt_seen,
-                    needed_ctx=needed_ctx,
-                    max_new=max_new,
-                    encode_s=encode_s,
-                )
-                return prepared_head
+                if built is not None:
+                    prepared_head = built
+                    return prepared_head
             return None
 
         def _fill_free_slots() -> None:
@@ -1982,7 +2099,7 @@ class MossGgmlEngine:
                     min_cnt=int(prep.item.recent_repeat_min_count),
                     rec_pen=float(prep.item.recent_repeat_penalty),
                 )
-                tok0 = sampler.sample_next(first_logits)
+                tok0 = sampler.sample_next(first_logits, in_place=True)
                 if self.l.llama_vocab_is_eog(self.vocab, tok0):
                     self.l.llama_memory_seq_rm(self.l.llama_get_memory(self.ctx), int(seq_id), -1, -1)
                     free_seq_ids.append(seq_id)
@@ -2041,6 +2158,7 @@ class MossGgmlEngine:
                 )
 
         l = self.l
+        batch_failed = False
         try:
             _fill_free_slots()
             while active:
@@ -2071,7 +2189,7 @@ class MossGgmlEngine:
                     if not logits_ptr:
                         raise RuntimeError(f"llama_get_logits_ith({b_idx}) returned NULL")
                     logits = np.ctypeslib.as_array(logits_ptr, shape=(self.n_vocab,))
-                    tok = slot.sampler.sample_next(logits)
+                    tok = slot.sampler.sample_next(logits, in_place=True)
                     hit_eog = bool(l.llama_vocab_is_eog(self.vocab, tok))
                     loop_hit = False
                     if not hit_eog:
@@ -2124,9 +2242,14 @@ class MossGgmlEngine:
                                 loop_detected=loop_hit,
                             ),
                         )
-                    if pending or prepared_head is not None:
+                    if pending or mel_queue or prepared_head is not None:
                         _fill_free_slots()
+        except BaseException:
+            batch_failed = True
+            raise
         finally:
+            if mel_pool is not None:
+                mel_pool.shutdown(wait=not batch_failed, cancel_futures=True)
             if self.ctx:
                 self.l.llama_memory_clear(self.l.llama_get_memory(self.ctx), True)
 
