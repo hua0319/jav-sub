@@ -14,7 +14,7 @@ import pytest
 from core.gpu import (
     GpuDeviceInfo,
     GpuPoolCoordinator,
-    discover_eligible_gpus,
+    build_gpu_inventory,
     resolve_gpu_worker_limit,
 )
 from core.paths import WorkspacePaths
@@ -22,7 +22,7 @@ from core.settings import SettingsManager
 
 
 def test_discover_eligible_gpus_and_worker_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
 
     ws = WorkspacePaths(tmp_path / "elig_ws")
     ws.ensure_runtime_dirs()
@@ -36,7 +36,8 @@ def test_discover_eligible_gpus_and_worker_limit(monkeypatch: pytest.MonkeyPatch
     ]
     monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: list(fake_vk))
 
-    eligible = discover_eligible_gpus(snap)
+    inv = build_gpu_inventory(snap)
+    eligible = [(t.probe_index, inv.detected[t.probe_index]) for t in inv.eligible]
     assert [(pos, g.name) for pos, g in eligible] == [(0, "Intel Arc A770"), (1, "Intel Arc A770")]
     assert resolve_gpu_worker_limit(len(eligible), snap) == 2
     assert resolve_gpu_worker_limit(len(eligible), snap.with_overrides(GPU_MAX_WORKERS=1)) == 1
@@ -126,7 +127,7 @@ def test_gpu_pool_coordinator_isolation_and_global_lease() -> None:
 def test_per_gpu_device_binding_vulkan_and_cuda(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import llm.local_server as ls_mod
     from asr import worker as worker_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from llm import vram as vram_mod
 
     ws = WorkspacePaths(tmp_path / "bind_ws")
@@ -408,7 +409,7 @@ def test_web_runtime_and_cli_dual_gpu_fifo_parallelism(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import cli as cli_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.store import NewJobRequest
     from pipeline.runner import JobRunResult, PipelineRunner
     from web.runtime import WebRuntime
@@ -621,8 +622,10 @@ def test_web_runtime_and_cli_dual_gpu_fifo_parallelism(
     capsys.readouterr()
 
     # Doctor reports both GPUs and `parallel_gpu_workers=2`.
-    monkeypatch.setattr(cli_mod, "select_runtime_spec", lambda *_a, **_kw: (SimpleNamespace(backend="vulkan", display_name="Vulkan"), list(fake_dual)))
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    import app.diagnostics as diag_mod
+
+    monkeypatch.setattr(diag_mod, "select_runtime_spec", lambda *_a, **_kw: (SimpleNamespace(backend="vulkan", display_name="Vulkan"), list(fake_dual)))
+    monkeypatch.setattr(diag_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
     rc_doc = cli_mod.run_cli(["doctor", "--json"], paths=cli_ws)
     assert rc_doc == 0
     doc_payload = json.loads(capsys.readouterr().out)
@@ -636,8 +639,8 @@ def test_heterogenous_4gb_plus_16gb_inventory_and_fail_closed_binding(
     """Acceptance 1: 4GB + 16GB heterogenous host selects the 16GB card everywhere and fails closed."""
     import cli as cli_mod
     from asr import moss_ggml_engine as engine_mod
-    from core import gpu as gpu_mod
-    from core import hub as hub_mod
+    from core.gpu import discovery as gpu_mod
+    from core import llama_runtime as rt_mod
     from core import model_updater as mu_mod
     from core.gpu import build_gpu_inventory, require_cuda_gpu
     from web.runtime import WebRuntime
@@ -667,7 +670,7 @@ def test_heterogenous_4gb_plus_16gb_inventory_and_fail_closed_binding(
         ),
     ]
     monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: list(het_gpus))
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: list(het_gpus))
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _s=None: list(het_gpus))
 
     ws = WorkspacePaths(tmp_path / "het_ws")
     ws.ensure_runtime_dirs()
@@ -689,7 +692,9 @@ def test_heterogenous_4gb_plus_16gb_inventory_and_fail_closed_binding(
     monkeypatch.setattr(gpu_mod, "probe_gpus", lambda _s=None: list(het_gpus))
 
     # Trial-load target resolves the eligible 16GB card (`device_index=2`), NOT the 4GB card at index 0.
-    assert mu_mod._resolve_trial_load_target(ws, snap) == (2, "cuda", False)
+    dev_idx, backend_name, force_mmproj_cpu, primary_target = mu_mod._resolve_trial_load_target(ws, snap)
+    assert (dev_idx, backend_name, force_mmproj_cpu) == (2, "cuda", False)
+    assert primary_target is not None and primary_target.device_index == 2
 
     # WebRuntime binds its single slot to the 16GB card and reports `model_readiness` OK.
     rt = WebRuntime(paths=ws, start_worker=False)
@@ -706,7 +711,9 @@ def test_heterogenous_4gb_plus_16gb_inventory_and_fail_closed_binding(
         rt.shutdown()
 
     # CLI `doctor` also consumes `GpuInventory` and reports OK with `eligible_count=1`.
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    import app.diagnostics as diag_mod
+
+    monkeypatch.setattr(diag_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
     rc = cli_mod.run_cli(["doctor", "--json"], paths=ws)
     assert rc == 0
     doc = json.loads(capsys.readouterr().out)
@@ -747,7 +754,7 @@ def test_dispatcher_primary_preference_slot_isolation_and_dynamic_limit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Acceptance 2, 4 & 8: Primary GPU preference, fatal slot isolation, dynamic 2->1 limit, single-job cancel & resume."""
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.errors import FatalCudaError
     from core.store import NewJobRequest
     from pipeline.runner import JobRunResult, PipelineRunner
@@ -969,8 +976,6 @@ def test_dispatcher_primary_preference_slot_isolation_and_dynamic_limit(
         # Saving unrelated settings MUST NOT clear isolated hardware-fault slots.
         rt.save_settings_guarded({"TARGET_LANG": "English"})
         assert rt._dispatch_slots[0].isolated is True
-        rt._dispatcher.reset_isolated_slots()
-        assert rt._dispatch_slots[0].isolated is False
         # Sanity check FatalCudaError type check helper.
         assert isinstance(FatalCudaError("x"), FatalCudaError)
     finally:
@@ -986,7 +991,7 @@ def test_cli_propagates_worker_and_sqlite_exceptions_nonzero(
     import sqlite3
 
     import cli as cli_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.store import JobStore
     from pipeline.runner import PipelineRunner
 
@@ -1031,7 +1036,7 @@ def test_audio_scheduler_atomic_admission_low_disk_and_bg_cancel_handoff(
 ) -> None:
     """Acceptance 5 & 6: Dual-GPU low disk + prefetch=0 atomic admission, and foreground/background cancel handoff."""
     import cli as cli_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.media import AudioStreamInfo, MediaProbeInfo
     from pipeline.prefetch import AudioScheduler, PrefetchCandidate
     from pipeline.runner import JobRunResult, PipelineRunner
@@ -1250,7 +1255,7 @@ def test_cross_process_gpu_lock_and_peer_idle_asr_eviction(
 ) -> None:
     """Acceptance 7: Cross-process GPU lock skips busy GPU, shares NVIDIA CUDA/Vulkan key, and evicts idle ASR on peer arrival."""
     from asr.worker import AsrWorkerManager
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.gpu import (
         GpuCoordinator,
         SlotFileLockGuard,
@@ -1374,7 +1379,7 @@ def test_audit_p1_vulkan_identity_admission_lock_idle_timer_and_dispatcher_guard
     import llm.local_server as ls_mod
     from asr import moss_ggml_engine as engine_mod
     from asr.worker import AsrWorkerManager
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.errors import FatalCudaError
     from core.gpu import (
         GpuCoordinator,
@@ -1626,7 +1631,7 @@ def test_audit_p1_vulkan_identity_admission_lock_idle_timer_and_dispatcher_guard
         assert j_c is not None and j_c["status"] == "failed"
         assert "unhandled runner crash" in str(j_c["error"])
         assert len(rt_crash._active_job_ids) == 0
-        assert rt_crash.store.has_active_jobs() is False
+        assert rt_crash.store.has_inflight_jobs() is False and rt_crash.store.has_paused_jobs() is False
 
         # --- P1-2: Post-claim setup exception (`claim_foreground` throws) cleanly finalizes claimed job ---
         v_claim_boom = tmp_path / "claim_boom.mp4"
@@ -1667,7 +1672,7 @@ def test_audit_p1_vulkan_identity_admission_lock_idle_timer_and_dispatcher_guard
             assert j_ce1 is not None and j_ce1["status"] == "failed"
             assert "prefetch boom" in str(j_ce1["error"])
             assert len(rt_ce._active_job_ids) == 0
-            assert rt_ce.store.has_active_jobs() is False
+            assert rt_ce.store.has_inflight_jobs() is False and rt_ce.store.has_paused_jobs() is False
         finally:
             rt_ce.shutdown()
         assert cb_ids
@@ -1789,7 +1794,7 @@ def test_release_foreground_exception_never_breaks_cli_exit_code_or_web_cleanup(
 ) -> None:
     """P1: `release_foreground()` raising must not turn CLI failed runs into exit 0 or leak Web active jobs."""
     import cli as cli_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.store import NewJobRequest
     from pipeline.prefetch import AudioScheduler
     from pipeline.runner import JobRunResult, PipelineRunner
@@ -1868,7 +1873,7 @@ def test_gpu_strict_physical_identity_all_slots_isolation_and_oom_non_isolation(
 ) -> None:
     """P1: strict physical device_id matching (no sibling fallback), OOM non-isolation, and all-slots-isolated pause/stop."""
     import cli as cli_mod
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core.errors import FatalCudaError
     from core.gpu import GpuTarget, require_cuda_gpu
     from core.store import NewJobRequest
@@ -2206,7 +2211,9 @@ def test_gpu_strict_physical_identity_all_slots_isolation_and_oom_non_isolation(
     # CUDA ASR worker also passes live `(0, "CUDA0")` into `base_key` (not stale `"CUDA1"`).
     asr_mgr = worker_mod.AsrWorkerManager(p102_ws, GpuCoordinator(), gpu_index=1, gpu_target=target_cuda_b)
     captured_asr_keys: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_mod.require_cuda_gpu)
+    from core.gpu import policy as gpu_policy_mod
+
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_policy_mod.require_cuda_gpu)
     monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: p102_ws.runtime_llama_dir)
     monkeypatch.setattr(
         worker_mod,
@@ -2292,7 +2299,9 @@ def test_gpu_strict_physical_identity_all_slots_isolation_and_oom_non_isolation(
                 snap_p102,
             )
         assert loaded_args == [(0, exp_name)]
-    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_mod.require_cuda_gpu)
+    from core.gpu import policy as gpu_policy_mod
+
+    monkeypatch.setattr(worker_mod, "require_cuda_gpu", gpu_policy_mod.require_cuda_gpu)
 
     # 5b. Vulkan: dual A770 where GPU A (`luid:0:1001`) vanishes & GPU B (`luid:0:2002`) shifts from 1 -> 0.
     vk_rt_dir = p102_ws.runtime_llama_dir

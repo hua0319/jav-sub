@@ -136,11 +136,9 @@ def validate_prepared_audio(
     video_path: Path,
     snapshot: ConfigSnapshot,
     *,
-    verify_fingerprint: bool = False,
     fingerprint_fn: Callable[[Path], str] = compute_media_fingerprint,
 ) -> bool:
     """Verify an in-memory `PreparedAudio` still matches the source file, config, and disk integrity."""
-    del verify_fingerprint  # Fingerprint is always verified to prevent same-size/mtime stale reuse.
     try:
         resolved = Path(video_path).resolve()
         if os.path.normcase(str(resolved)) != os.path.normcase(str(prepared.video_path)):

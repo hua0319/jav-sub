@@ -33,18 +33,19 @@ from core.media import (
     probe_media_info,
 )
 from core.paths import WorkspacePaths
-from core.settings import ConfigSnapshot, SettingsManager
+from core.settings import ConfigSnapshot, SettingsManager, is_default_japanese_source
 from core.store import JobStore
 from llm.local_server import LlamaServerManager
 from llm.translator import SubtitleTranslator
 from pipeline.audio import prepare_job_audio
 from pipeline.prefetch import AudioScheduler
+from core.archive import extract_source_cues_from_archive, verify_generation_dir
 from pipeline.publisher import (
     export_verified_generation,
-    extract_source_cues_from_archive,
     publish_job_outputs,
-    verify_generation_dir,
+    reexport_from_generation,
 )
+from subtitles.options import SubtitleOptions
 from subtitles.planner import plan_source_cues
 from subtitles.srt import load_srt_file
 
@@ -129,11 +130,148 @@ class PipelineRunner:
 
     def shutdown(self) -> None:
         try:
-            self.asr_worker.shutdown()
-            self.llama_server.shutdown()
+            try:
+                self.asr_worker.shutdown()
+            except Exception:
+                logger.exception("ASR worker shutdown failed")
+            try:
+                self.llama_server.shutdown()
+            except Exception:
+                logger.exception("Local llama-server shutdown failed")
         finally:
             if self.slot_lock is not None:
                 self.slot_lock.force_release()
+
+    def _finish_job(
+        self,
+        job_id: str,
+        run_id: str,
+        *,
+        status: str,
+        srt_path: str,
+        cue_count: int = 0,
+        duration_s: float = 0.0,
+        store_duration_s: float | None = None,
+        generation_dir: str = "",
+        output_srt_path: str = "",
+        error_code: str = "",
+        error_message: str = "",
+    ) -> tuple[dict[str, Any] | None, JobRunResult]:
+        rec = self.store.finish_run(
+            job_id,
+            run_id,
+            status=status,
+            subtitle_cue_count=cue_count,
+            duration_s=duration_s if store_duration_s is None and status != "paused" else store_duration_s,
+            generation_dir=generation_dir,
+            output_srt_path=output_srt_path,
+            error_code=error_code,
+            error_message=error_message,
+        )
+        final_status = str(rec["status"]) if rec is not None else status
+        final_code = "" if final_status == "paused" else error_code
+        final_msg = "" if final_status == "paused" else error_message
+        self._emit_terminal(rec)
+        return (
+            rec,
+            JobRunResult(
+                job_id=job_id,
+                run_id=run_id,
+                status=final_status,
+                srt_path=srt_path,
+                cue_count=cue_count,
+                duration_s=duration_s,
+                error_code=final_code,
+                error_message=final_msg,
+            ),
+        )
+
+    def _try_recover_existing_generation(
+        self,
+        job: dict[str, Any],
+        *,
+        job_id: str,
+        run_id: str,
+        target_srt_path: Path,
+        mode: str,
+        on_exists: str,
+        snapshot: ConfigSnapshot,
+        job_tmp_dir: Path,
+        started_t: float,
+        protected_norms: set[str],
+        cancel_event: threading.Event | None,
+        report_stage: Any,
+        log_fn: Any,
+    ) -> JobRunResult | None:
+        existing_gen_str = str(job.get("generation_dir") or "").strip()
+        if not existing_gen_str:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
+        existing_gen = Path(existing_gen_str)
+        verified_manifest = verify_generation_dir(existing_gen)
+        if verified_manifest is None:
+            return None
+
+        report_stage(StageId.EXPORTING.value, 0, 1)
+        try:
+            bilingual_name = str(verified_manifest.get("bilingual_filename") or "")
+            if bilingual_name and (existing_gen / bilingual_name).is_file():
+                exported_path, cue_count = reexport_from_generation(
+                    existing_gen,
+                    mode=str(verified_manifest.get("mode") or mode),
+                    target_srt_path=target_srt_path,
+                    target_lang=str(verified_manifest.get("target_lang") or snapshot.target_lang),
+                    on_exists=on_exists,
+                    protected_norms=protected_norms,
+                    reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
+                    options=SubtitleOptions.from_snapshot(snapshot),
+                    forbidden_dir=self.paths.outputs_dir,
+                )
+            else:
+                exported_path, cue_count = export_verified_generation(
+                    existing_gen,
+                    target_srt_path,
+                    on_exists=on_exists,
+                    protected_norms=protected_norms,
+                    reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
+                    forbidden_dir=self.paths.outputs_dir,
+                )
+        except AppError as exc:
+            if exc.code not in ("TARGET_EXISTS", "EXPORT_FAILED"):
+                raise
+            elapsed = round(time.perf_counter() - started_t, 2)
+            saved_cues = int(verified_manifest.get("cue_count") or 0)
+            log_fn(exc.user_message, level="warn")
+            _, res = self._finish_job(
+                job_id,
+                run_id,
+                status="export_failed",
+                srt_path=str(target_srt_path),
+                cue_count=saved_cues,
+                duration_s=elapsed,
+                generation_dir=str(existing_gen),
+                error_code=exc.code,
+                error_message=exc.user_message,
+            )
+            return res
+
+        shutil.rmtree(job_tmp_dir, ignore_errors=True)
+        elapsed = round(time.perf_counter() - started_t, 2)
+        log_fn(f"已从归档产物直接恢复导出 -> {exported_path.name}（共 {cue_count} 条字幕，耗时 {elapsed:.1f}s）")
+        _, res = self._finish_job(
+            job_id,
+            run_id,
+            status="done",
+            srt_path=str(exported_path),
+            cue_count=cue_count,
+            duration_s=elapsed,
+            generation_dir=str(existing_gen),
+            output_srt_path=str(exported_path)
+            if str(exported_path).lower() != str(target_srt_path).lower()
+            else "",
+        )
+        return res
 
     def execute_job(
         self,
@@ -244,73 +382,23 @@ class PipelineRunner:
                     run_log_path, f"jav_sub.job.{job_id}.{run_id}"
                 )
             # Fast-path export recovery if a verified generation already exists for this job.
-            existing_gen_str = str(job.get("generation_dir") or "").strip()
-            if existing_gen_str:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise JobCancelledError("任务已取消")
-                existing_gen = Path(existing_gen_str)
-                verified_manifest = verify_generation_dir(existing_gen)
-                if verified_manifest is not None:
-                    _report_stage(StageId.EXPORTING.value, 0, 1)
-                    try:
-                        exported_path, cue_count = export_verified_generation(
-                            existing_gen,
-                            target_srt_path,
-                            on_exists=on_exists,
-                            protected_norms=_protected_input_norms(),
-                            reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
-                            forbidden_dir=self.paths.outputs_dir,
-                        )
-                    except AppError as exc:
-                        if exc.code not in ("TARGET_EXISTS", "EXPORT_FAILED"):
-                            raise
-                        elapsed = round(time.perf_counter() - started_t, 2)
-                        saved_cues = int(verified_manifest.get("cue_count") or 0)
-                        _log(exc.user_message, level="warn")
-                        rec = self.store.finish_run(
-                            job_id,
-                            run_id,
-                            status="export_failed",
-                            subtitle_cue_count=saved_cues,
-                            duration_s=elapsed,
-                            generation_dir=str(existing_gen),
-                            error_code=exc.code,
-                            error_message=exc.user_message,
-                        )
-                        self._emit_terminal(rec)
-                        return JobRunResult(
-                            job_id=job_id,
-                            run_id=run_id,
-                            status="export_failed",
-                            srt_path=str(target_srt_path),
-                            cue_count=saved_cues,
-                            duration_s=elapsed,
-                            error_code=exc.code,
-                            error_message=exc.user_message,
-                        )
-                    shutil.rmtree(job_tmp_dir, ignore_errors=True)
-                    elapsed = round(time.perf_counter() - started_t, 2)
-                    _log(f"已从归档产物直接恢复导出 -> {exported_path.name}（共 {cue_count} 条字幕，耗时 {elapsed:.1f}s）")
-                    done_rec = self.store.finish_run(
-                        job_id,
-                        run_id,
-                        status="done",
-                        subtitle_cue_count=cue_count,
-                        duration_s=elapsed,
-                        generation_dir=str(existing_gen),
-                        output_srt_path=str(exported_path)
-                        if str(exported_path).lower() != str(target_srt_path).lower()
-                        else "",
-                    )
-                    self._emit_terminal(done_rec)
-                    return JobRunResult(
-                        job_id=job_id,
-                        run_id=run_id,
-                        status="done",
-                        srt_path=str(exported_path),
-                        cue_count=cue_count,
-                        duration_s=elapsed,
-                    )
+            recovered = self._try_recover_existing_generation(
+                job,
+                job_id=job_id,
+                run_id=run_id,
+                target_srt_path=target_srt_path,
+                mode=mode,
+                on_exists=on_exists,
+                snapshot=snapshot,
+                job_tmp_dir=job_tmp_dir,
+                started_t=started_t,
+                protected_norms=_protected_input_norms(),
+                cancel_event=cancel_event,
+                report_stage=_report_stage,
+                log_fn=_log,
+            )
+            if recovered is not None:
+                return recovered
 
             publish_meta: dict[str, Any] = {
                 "job_kind": job_kind,
@@ -450,9 +538,15 @@ class PipelineRunner:
 
                 _report_stage(StageId.PLANNING_CUES.value, 0, 1)
                 filter_vocalisations = snapshot.filter_vocalisations
+                raw_max_src_chars = int(snapshot.get("SUBTITLE_MAX_SOURCE_CHARS", 32))
+                eff_max_src_chars = (
+                    raw_max_src_chars
+                    if is_default_japanese_source(snapshot.asr_source_lang) or raw_max_src_chars != 32
+                    else 72
+                )
                 cues = plan_source_cues(
                     raw_segments,
-                    max_source_chars=int(snapshot.get("SUBTITLE_MAX_SOURCE_CHARS", 32)),
+                    max_source_chars=eff_max_src_chars,
                     max_display_s=float(snapshot.get("SUBTITLE_MAX_DISPLAY_DURATION_S", 7.0)),
                     min_duration_s=float(snapshot.get("SUBTITLE_MIN_DURATION_S", 0.6)),
                     linger_s=float(snapshot.get("SUBTITLE_LINGER_S", 0.35)),
@@ -503,7 +597,7 @@ class PipelineRunner:
                 on_exists=on_exists,
                 protected_norms=_protected_input_norms(),
                 reserved_output_norms=self.store.active_output_srt_norms(exclude_job_id=job_id),
-                strip_punctuation=snapshot.strip_punctuation,
+                options=SubtitleOptions.from_snapshot(snapshot),
                 source_lang=snapshot.asr_source_lang,
                 on_empty_export_log=_log_empty_before_archive,
             )
@@ -512,27 +606,18 @@ class PipelineRunner:
             if published.export_error:
                 err_code = published.export_error_code or "EXPORT_FAILED"
                 _log(published.export_error, level="warn")
-                rec = self.store.finish_run(
+                _, res = self._finish_job(
                     job_id,
                     run_id,
                     status="export_failed",
-                    subtitle_cue_count=published.cue_count,
+                    srt_path=str(published.exported_srt_path),
+                    cue_count=published.cue_count,
                     duration_s=elapsed,
                     generation_dir=str(published.generation_dir),
                     error_code=err_code,
                     error_message=published.export_error,
                 )
-                self._emit_terminal(rec)
-                return JobRunResult(
-                    job_id=job_id,
-                    run_id=run_id,
-                    status="export_failed",
-                    srt_path=str(published.exported_srt_path),
-                    cue_count=published.cue_count,
-                    duration_s=elapsed,
-                    error_code=err_code,
-                    error_message=published.export_error,
-                )
+                return res
 
             shutil.rmtree(job_tmp_dir, ignore_errors=True)
             if published.skipped_empty_export:
@@ -543,23 +628,16 @@ class PipelineRunner:
                     )
                 else:
                     _log(f"任务完成：未检测到有效对白（共 0 条字幕），未生成字幕文件（耗时 {elapsed:.1f}s）")
-                rec = self.store.finish_run(
+                _, res = self._finish_job(
                     job_id,
                     run_id,
-                    status="done",
-                    subtitle_cue_count=0,
-                    duration_s=elapsed,
-                    generation_dir=str(published.generation_dir),
-                )
-                self._emit_terminal(rec)
-                return JobRunResult(
-                    job_id=job_id,
-                    run_id=run_id,
                     status="done",
                     srt_path="",
                     cue_count=0,
                     duration_s=elapsed,
+                    generation_dir=str(published.generation_dir),
                 )
+                return res
 
             final_srt = published.exported_srt_path
             degraded_meta = publish_meta.get("asr_degraded_ranges")
@@ -572,52 +650,36 @@ class PipelineRunner:
                 )
                 degraded_note = f"；含 {len(degraded_meta)} 处未完全恢复识别区间（共 {deg_total_s:.1f}s，详见日志告警）"
             _log(f"任务完成：共导出 {published.cue_count} 条字幕 -> {final_srt.name}（耗时 {elapsed:.1f}s{degraded_note}）")
-            rec = self.store.finish_run(
+            _, res = self._finish_job(
                 job_id,
                 run_id,
-                status="done",
-                subtitle_cue_count=published.cue_count,
-                duration_s=elapsed,
-                generation_dir=str(published.generation_dir),
-                output_srt_path=str(final_srt) if str(final_srt).lower() != str(target_srt_path).lower() else "",
-            )
-            self._emit_terminal(rec)
-            return JobRunResult(
-                job_id=job_id,
-                run_id=run_id,
                 status="done",
                 srt_path=str(final_srt),
                 cue_count=published.cue_count,
                 duration_s=elapsed,
+                generation_dir=str(published.generation_dir),
+                output_srt_path=str(final_srt) if str(final_srt).lower() != str(target_srt_path).lower() else "",
             )
+            return res
 
         except JobCancelledError:
             elapsed = round(time.perf_counter() - started_t, 2)
             pause_intent = bool(is_pause_requested is not None and is_pause_requested())
-            rec = self.store.finish_run(
+            _, res = self._finish_job(
                 job_id,
                 run_id,
                 status="paused" if pause_intent else "cancelled",
-                duration_s=None if pause_intent else elapsed,
+                srt_path=str(target_srt_path),
+                duration_s=elapsed,
+                store_duration_s=None if pause_intent else elapsed,
                 error_code="" if pause_intent else "CANCELLED",
                 error_message="" if pause_intent else "任务已取消",
             )
-            final_status = str(rec["status"]) if rec is not None else ("paused" if pause_intent else "cancelled")
-            if final_status == "paused":
+            if res.status == "paused":
                 _log("任务已暂停，恢复后将自动复用已完成缓存", level="warn")
             else:
                 _log("任务已取消", level="warn")
-            self._emit_terminal(rec)
-            return JobRunResult(
-                job_id=job_id,
-                run_id=run_id,
-                status=final_status,
-                srt_path=str(target_srt_path),
-                cue_count=0,
-                duration_s=elapsed,
-                error_code="" if final_status == "paused" else "CANCELLED",
-                error_message="" if final_status == "paused" else "任务已取消",
-            )
+            return res
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -630,25 +692,16 @@ class PipelineRunner:
                     job_logger.error("Unexpected pipeline exception [%s]:\n%s", code, tb_text)
                 logger.exception("Unexpected pipeline exception for job %s [%s]", job_id, code)
             _log(f"任务失败 [{code}]：{user_msg}", level="stage-error")
-            rec = self.store.finish_run(
+            _, res = self._finish_job(
                 job_id,
                 run_id,
                 status="failed",
-                duration_s=elapsed,
-                error_code=code,
-                error_message=user_msg,
-            )
-            self._emit_terminal(rec)
-            return JobRunResult(
-                job_id=job_id,
-                run_id=run_id,
-                status="failed",
                 srt_path=str(target_srt_path),
-                cue_count=0,
                 duration_s=elapsed,
                 error_code=code,
                 error_message=user_msg,
             )
+            return res
         finally:
             if log_handler is not None and job_logger is not None:
                 job_logger.removeHandler(log_handler)

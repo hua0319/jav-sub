@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse
 
 from core.media import AUDIO_EXTENSIONS, INPUT_EXTENSIONS, MEDIA_EXTENSIONS, VIDEO_EXTENSIONS
 from core.paths import find_windows_system_exe
 
+logger = logging.getLogger(__name__)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -70,16 +70,26 @@ def validate_local_request(
     return None
 
 
-class LocalOriginSecurityMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Any) -> Response:
+class LocalOriginSecurityMiddleware:
+    """Pure ASGI middleware enforcing loopback Host/Origin/Sec-Fetch-Site without SSE buffering."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
         problem = validate_local_request(
-            request.method,
-            request.url.path,
-            list(request.scope.get("headers") or []),
+            str(scope.get("method") or "GET"),
+            str(scope.get("path") or ""),
+            list(scope.get("headers") or []),
         )
         if problem is not None:
-            return JSONResponse({"detail": problem}, status_code=403)
-        return await call_next(request)
+            response = JSONResponse({"detail": problem}, status_code=403)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def build_player_launch_command(
@@ -306,18 +316,31 @@ def pick_native_videos() -> list[str]:
         "  ConvertTo-Json -Compress @($dlg.FileNames) "
         "} else { '[]' }"
     )
-    res = subprocess.run(
-        [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-    )
+    try:
+        res = subprocess.run(
+            [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Native file picker aborted: %s", exc)
+        return []
+    if res.returncode != 0:
+        logger.warning("Native file picker exited with code %s", res.returncode)
+        return []
     raw = res.stdout.strip()
     if not raw:
         return []
-    parsed = json.loads(raw)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        logger.warning("Native file picker returned invalid JSON: %s", exc)
+        return []
+    if not isinstance(parsed, list):
+        return []
     return [str(Path(p).resolve()) for p in parsed if isinstance(p, str) and p.strip()]
 
 
@@ -335,14 +358,21 @@ def pick_native_directory(title: str = "选择文件夹") -> str:
         "  $dlg.SelectedPath "
         "}"
     )
-    res = subprocess.run(
-        [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=300,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-    )
+    try:
+        res = subprocess.run(
+            [_powershell_exe(), "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Native folder picker aborted: %s", exc)
+        return ""
+    if res.returncode != 0:
+        logger.warning("Native folder picker exited with code %s", res.returncode)
+        return ""
     selected = res.stdout.strip()
     return str(Path(selected).resolve()) if selected else ""
 

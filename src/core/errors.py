@@ -123,10 +123,16 @@ class AppError(RuntimeError):
 
 
 class OutputConflictError(AppError):
-    def __init__(self, output_path: str, existing_job_id: str | None = None) -> None:
+    def __init__(
+        self,
+        output_path: str,
+        existing_job_id: str | None = None,
+        *,
+        message: str = "",
+    ) -> None:
         super().__init__(
             "OUTPUT_CONFLICT",
-            f"目标字幕路径正在被其他任务使用：{output_path}",
+            message or f"目标字幕路径正在被其他任务使用：{output_path}",
         )
         self.output_path = output_path
         self.existing_job_id = existing_job_id
@@ -135,6 +141,13 @@ class OutputConflictError(AppError):
 class FatalCudaError(AppError):
     def __init__(self, user_message: str) -> None:
         super().__init__("CUDA_FATAL", user_message)
+
+
+class GpuVramBelowMinimumError(AppError):
+    """Raised when a healthy GPU is below the configured minimum VRAM threshold (never isolates GPU)."""
+
+    def __init__(self, user_message: str) -> None:
+        super().__init__("GPU_VRAM_BELOW_MINIMUM", user_message)
 
 
 _NTSTATUS_NAMES: dict[int, tuple[str, str]] = {
@@ -229,6 +242,17 @@ def is_fatal_cuda_error(exc: BaseException | None) -> bool:
     return False
 
 
+def _exception_chain_has_oom(exc: BaseException | None) -> bool:
+    seen: set[int] = set()
+    curr: BaseException | None = exc
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        if is_oom_error_text(str(curr)):
+            return True
+        curr = curr.__cause__ or curr.__context__
+    return False
+
+
 def classify_job_error(exc: BaseException) -> tuple[str, str]:
     """Map an exception into ``(error_code, clean_user_message)``."""
     if isinstance(exc, JobCancelledError):
@@ -237,13 +261,12 @@ def classify_job_error(exc: BaseException) -> tuple[str, str]:
         return (exc.code, redact_sensitive_text(exc.user_message))
 
     raw = str(exc).strip() or type(exc).__name__
-    lower = raw.lower()
 
     if is_fatal_cuda_error(exc):
-        if is_oom_error_text(lower):
+        if _exception_chain_has_oom(exc):
             return (
                 "OUT_OF_MEMORY",
-                "显卡显存不足，请关闭其他占用显存的程序后重试（需 ≥ 8 GB 显存）。",
+                "显卡显存不足，请关闭其他占用显存的程序后重试（本地翻译建议 ≥ 8 GB 显存，6 GB 显存可改用在线 API 或仅日文模式）。",
             )
         return (
             "CUDA_ERROR",

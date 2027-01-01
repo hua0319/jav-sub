@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -14,23 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from core.paths import write_json_atomic  # noqa: E402
+from core.release_bundle import (  # noqa: E402
+    RELEASE_MANIFEST_SCHEMA as MANIFEST_SCHEMA,
+    sha256_file as sha256_of,
+    write_json_atomic,
+)
 
-MANIFEST_SCHEMA = "release_manifest_v2"
 CATEGORY_BY_SUFFIX = {
-    ".gguf": "weights",
     ".exe": "binary",
     ".dll": "binary",
 }
 REPO_FILES = ("uv.lock", "pyproject.toml")
-
-
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _git(*args: str) -> str:

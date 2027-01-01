@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from asr.cache import ASR_CACHE_DB_NAME, ASR_CACHE_SCHEMA
+from core.archive import GENERATION_MANIFEST_SCHEMA, is_safe_archive_member_name
 from core.hub import find_local_gguf_safe, repo_dir_slug
 from core.hub_cache import (
     OFFICIAL_RETIRED_HF_REPOS,
     delete_hub_obsolete_files,
     delete_hub_obsolete_revisions,
+    scan_dir_lstat_bytes_files,
     scan_hub_obsolete_revisions,
 )
 from core.model_updater import collect_asr_model_protection
@@ -29,10 +31,10 @@ from core.paths import (
     is_reparse_point,
     is_safe_workspace_path,
     no_window_kwargs,
+    normalize_path_set as _normalize_path_set,
 )
 from core.settings import ConfigSnapshot
 from llm.cache import LLM_CACHE_SCHEMA
-from pipeline.publisher import GENERATION_MANIFEST_SCHEMA
 
 logger = logging.getLogger(__name__)
 
@@ -179,29 +181,7 @@ def _scan_tree_lstat(root: Path, *, workspace_root: Path) -> tuple[int, int]:
             return (int(os.lstat(root).st_size), 1)
         except OSError:
             return (0, 0)
-    total_bytes = 0
-    total_files = 0
-    stack: list[Path] = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    ep = Path(entry.path)
-                    if is_reparse_point(ep):
-                        continue
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(ep)
-                        elif entry.is_file(follow_symlinks=False):
-                            st = entry.stat(follow_symlinks=False)
-                            total_bytes += int(st.st_size)
-                            total_files += 1
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-    return (total_bytes, total_files)
+    return scan_dir_lstat_bytes_files(root)
 
 
 def _delete_file_safe(
@@ -472,7 +452,7 @@ def _collect_verified_output_archive_files(
                 return None
             allowed_names: set[str] = {"manifest.json"}
             for fname in raw_files.keys():
-                if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+                if not isinstance(fname, str) or not is_safe_archive_member_name(fname):
                     return None
                 allowed_names.add(fname)
             try:
@@ -531,17 +511,6 @@ def _is_cleanable_flat_model_dir(candidate: Path, *, workspace_root: Path) -> bo
         except OSError:
             return False
     return has_weight_asset
-
-
-def _normalize_path_set(paths_set: frozenset[Path] | set[Path]) -> set[str]:
-    out: set[str] = set()
-    for p in paths_set:
-        out.add(str(p).lower())
-        try:
-            out.add(str(p.resolve()).lower())
-        except OSError:
-            pass
-    return out
 
 
 def build_storage_protection(
@@ -671,7 +640,10 @@ def _scan_obsolete_models(
                     continue
                 if _is_protected_file(ep):
                     continue
-                sz = int(entry.stat(follow_symlinks=False).st_size)
+                try:
+                    sz = int(entry.stat(follow_symlinks=False).st_size)
+                except OSError:
+                    continue
                 items.append(
                     ObsoleteModelItem(
                         item_id=f"asr-managed:{entry.name}",
@@ -715,7 +687,12 @@ def _scan_obsolete_models(
                 continue
 
             if not has_protected_or_unknown:
-                total_sz = sum(int(os.lstat(f).st_size) for f in rev_weight_files if f.exists())
+                total_sz = 0
+                for f in rev_weight_files:
+                    try:
+                        total_sz += int(os.lstat(f).st_size)
+                    except OSError:
+                        pass
                 short_rev = entry.name[:7]
                 items.append(
                     ObsoleteModelItem(
@@ -1197,67 +1174,64 @@ def _build_category_plans(
                 temp_rules.append(_ScopedRule(ep, paths.jobs_tmp_dir, "all_rm_root"))
         except OSError:
             pass
+    def _is_file_lock_idle(lock_path: Path) -> bool:
+        if not lock_path.exists():
+            return True
+        try:
+            from filelock import FileLock, Timeout
+
+            probe_lock = FileLock(str(lock_path), timeout=0.0)
+            probe_lock.acquire()
+            probe_lock.release()
+            return True
+        except (Timeout, OSError):
+            return False
+
     if paths.mux_tmp_dir.is_dir() and not has_reparse_point_between(paths.mux_tmp_dir, workspace_root=paths.root):
-        mux_idle = True
-        if paths.mux_lock_path.exists():
-            try:
-                from filelock import FileLock, Timeout
-
-                probe_lock = FileLock(str(paths.mux_lock_path), timeout=0.0)
-                probe_lock.acquire()
-                probe_lock.release()
-            except Timeout:
-                mux_idle = False
-            except OSError:
-                pass
-        if mux_idle:
+        if _is_file_lock_idle(paths.mux_lock_path):
             temp_rules.append(_ScopedRule(paths.mux_tmp_dir, paths.mux_tmp_dir, "all_keep_root"))
-    if paths.prefetch_tmp_dir.is_dir() and not has_reparse_point_between(
-        paths.prefetch_tmp_dir, workspace_root=paths.root
-    ):
-        prefetch_idle = True
-        if paths.prefetch_lock_path.exists():
-            try:
-                from filelock import FileLock, Timeout
 
-                pf_probe = FileLock(str(paths.prefetch_lock_path), timeout=0.0)
-                pf_probe.acquire()
-                pf_probe.release()
-            except Timeout:
-                prefetch_idle = False
-            except OSError:
-                pass
-        if prefetch_idle:
-            keep_pf = protection.protected_tmp_ids | protection.failed_tmp_ids
-            try:
-                for sess_entry in sorted(os.scandir(paths.prefetch_tmp_dir), key=lambda e: e.name):
-                    sess_path = Path(sess_entry.path)
-                    if is_reparse_point(sess_path):
-                        continue
-                    if not sess_entry.is_dir(follow_symlinks=False):
-                        temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
-                        continue
-                    has_protected_child = False
-                    removable_children: list[Path] = []
-                    try:
-                        for item_entry in sorted(os.scandir(sess_path), key=lambda e: e.name):
-                            item_path = Path(item_entry.path)
-                            if is_reparse_point(item_path):
-                                has_protected_child = True
-                                continue
-                            if item_entry.name in keep_pf:
-                                has_protected_child = True
-                                continue
-                            removable_children.append(item_path)
-                    except OSError:
-                        continue
-                    if not has_protected_child:
-                        temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
-                    else:
-                        for child_path in removable_children:
-                            temp_rules.append(_ScopedRule(child_path, paths.prefetch_tmp_dir, "all_rm_root"))
-            except OSError:
-                pass
+    prefetch_safe_dir = paths.prefetch_tmp_dir.is_dir() and not has_reparse_point_between(
+        paths.prefetch_tmp_dir, workspace_root=paths.root
+    )
+    prefetch_idle = prefetch_safe_dir and _is_file_lock_idle(paths.prefetch_lock_path)
+    failed_prefetch_rules: list[_ScopedRule] = []
+    if prefetch_idle:
+        keep_pf = protection.protected_tmp_ids | protection.failed_tmp_ids
+        only_failed_pf = protection.failed_tmp_ids - protection.protected_tmp_ids
+        try:
+            for sess_entry in sorted(os.scandir(paths.prefetch_tmp_dir), key=lambda e: e.name):
+                sess_path = Path(sess_entry.path)
+                if is_reparse_point(sess_path):
+                    continue
+                if not sess_entry.is_dir(follow_symlinks=False):
+                    temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
+                    continue
+                has_protected_child = False
+                removable_children: list[Path] = []
+                try:
+                    for item_entry in sorted(os.scandir(sess_path), key=lambda e: e.name):
+                        item_path = Path(item_entry.path)
+                        if is_reparse_point(item_path):
+                            has_protected_child = True
+                            continue
+                        if item_entry.name in keep_pf:
+                            has_protected_child = True
+                            if item_entry.name in only_failed_pf:
+                                failed_prefetch_rules.append(
+                                    _ScopedRule(item_path, paths.prefetch_tmp_dir, "all_rm_root")
+                                )
+                            continue
+                        removable_children.append(item_path)
+                except OSError:
+                    continue
+                if not has_protected_child:
+                    temp_rules.append(_ScopedRule(sess_path, paths.prefetch_tmp_dir, "all_rm_root"))
+                else:
+                    for child_path in removable_children:
+                        temp_rules.append(_ScopedRule(child_path, paths.prefetch_tmp_dir, "all_rm_root"))
+        except OSError:
+            pass
     pending_update = paths.updates_tmp_dir / "pending-update.json"
     if (
         paths.updates_tmp_dir.is_dir()
@@ -1295,6 +1269,7 @@ def _build_category_plans(
             cand = paths.jobs_tmp_dir / jid
             if cand.exists() and not is_reparse_point(cand):
                 failed_rules.append(_ScopedRule(cand, paths.jobs_tmp_dir, "all_rm_root"))
+    failed_rules.extend(failed_prefetch_rules)
     if (
         paths.upgrade_leftovers_dir.is_dir()
         and not has_reparse_point_between(paths.upgrade_leftovers_dir, workspace_root=paths.root)

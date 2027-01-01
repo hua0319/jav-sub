@@ -37,11 +37,6 @@ _BRACKET_TOKEN_RE = re.compile(r"\[+([^\[\]\r\n]*?)\]+")
 _TRUNCATED_TRAILING_TS_RE = re.compile(
     r"\[\s*\d+(?::\d{1,2}){0,2}(?:\.\d*)?\s*$"
 )
-_ACOUSTIC_EVENT_WORDS = (
-    r"laughter|laugh|music|bgm|applause|cough|sigh|noise|breath|cry|gasp|silence|inaudible|chuckle|giggle|sob|scream|groan|moan|kiss"
-    r"|音楽|笑い|笑|拍手|咳|ため息|泣き声|泣く|悲鳴|呼吸|息|雑音|無音|歓声|効果音|くしゃみ|いびき|うめき声"
-    r"|音乐|笑声|掌声|咳嗽|叹气|哭声|噪声|静音|呼吸声|尖叫|欢呼"
-)
 # Strict non-speech allowlist for ASR loop exemption: intentionally excludes `inaudible`
 # (which signals unintelligible speech rather than guaranteed non-speech).
 _NON_SPEECH_EVENT_WORDS = (
@@ -49,6 +44,7 @@ _NON_SPEECH_EVENT_WORDS = (
     r"|音楽|笑い|笑|拍手|咳|ため息|泣き声|泣く|悲鳴|呼吸|息|雑音|無音|歓声|効果音|くしゃみ|いびき|うめき声"
     r"|音乐|笑声|掌声|咳嗽|叹气|哭声|噪声|静音|呼吸声|尖叫|欢呼"
 )
+_ACOUSTIC_EVENT_WORDS = rf"{_NON_SPEECH_EVENT_WORDS}|inaudible"
 _NON_SPEECH_EVENT_INNER_RE = re.compile(rf"^(?:{_NON_SPEECH_EVENT_WORDS})$", re.IGNORECASE)
 _ACOUSTIC_EVENT_INNER_RE = re.compile(rf"^(?:{_ACOUSTIC_EVENT_WORDS})$", re.IGNORECASE)
 _ACOUSTIC_EVENT_TAG_RE = re.compile(
@@ -274,17 +270,6 @@ def inspect_moss_raw_structure(raw_text: str) -> tuple[list[str], list[str], boo
             else:
                 event_tags.append(inner)
     return (plain_chunks, event_tags, has_empty_brackets)
-
-
-def extract_moss_plain_text_chunks(raw_text: str) -> list[str]:
-    """Return normalized non-empty plain-text chunks outside `[...]` structural tags."""
-    plain_chunks, _tags, _has_empty = inspect_moss_raw_structure(raw_text)
-    return plain_chunks
-
-
-def has_moss_speech_text(raw_text: str) -> bool:
-    """Return True if raw output contains dialogue text outside `[...]` structural tags."""
-    return bool(extract_moss_plain_text_chunks(raw_text))
 
 
 def detect_token_cycle(

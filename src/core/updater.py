@@ -6,16 +6,16 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import tempfile
 import threading
 import time
 import zipfile
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin
 
 import httpx
 
@@ -33,84 +33,35 @@ from core.paths import (
     default_paths,
     read_app_version,
     read_bundled_release_notes,
-    sha256_file as _stream_sha256,
     write_bytes_atomic,
     write_json_atomic,
+)
+from core.release_bundle import (
+    GITHUB_LATEST_RELEASE_URL,
+    GITHUB_RELEASES_LATEST_PAGE_URL,
+    GITHUB_RELEASES_PAGE_URL,
+    PENDING_UPDATE_NAME as PENDING_UPDATE_FILE,
+    RELEASE_INDEX_NAME as RELEASE_INDEX_NAME,
+    RELEASE_INDEX_SCHEMA as RELEASE_INDEX_SCHEMA,
+    RELEASE_MANIFEST_NAME as UPDATE_MANIFEST_NAME,
+    RELEASE_MANIFEST_SCHEMA as RELEASE_MANIFEST_SCHEMA,
+    SHA256_HEX_RE as _SHA256_RE,
+    UPDATE_ARCHIVE_NAME,
+    UPDATE_LIGHT_ARCHIVE_NAME,
+    UPDATE_LIGHT_SHA256_NAME,
+    UPDATE_SHA256_NAME,
+    extract_update_zip_safely as _extract_update_zip_safely,
+    hydrate_staged_bin as _hydrate_staged_bin,
+    is_allowed_release_url,
+    local_bin_matches_manifest as _raw_local_bin_matches_manifest,
+    parse_strict_semver,
+    validate_manifest_header as _validate_manifest_header,
+    validate_safe_relpath as validate_safe_relpath,
+    verify_staged_manifest,
 )
 from core.settings import SettingsManager
 
 logger = logging.getLogger(__name__)
-
-GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
-GITHUB_RELEASES_PAGE_URL = "https://github.com/jaykwok/jav-sub/releases"
-GITHUB_RELEASES_LATEST_PAGE_URL = f"{GITHUB_RELEASES_PAGE_URL}/latest"
-UPDATE_ARCHIVE_NAME = "jav-sub-windows-x64.zip"
-UPDATE_SHA256_NAME = "jav-sub-windows-x64.zip.sha256"
-UPDATE_LIGHT_ARCHIVE_NAME = "jav-sub-update.zip"
-UPDATE_LIGHT_SHA256_NAME = "jav-sub-update.zip.sha256"
-UPDATE_MANIFEST_NAME = "release-manifest.json"
-RELEASE_MANIFEST_SCHEMA = "release_manifest_v2"
-RELEASE_INDEX_NAME = "release-files.json"
-RELEASE_INDEX_SCHEMA = "release_files_v1"
-PENDING_UPDATE_FILE = "pending-update.json"
-
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
-_SHA256_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
-_FORBIDDEN_TOP_DIRS = frozenset(
-    {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
-)
-_WINDOWS_RESERVED_NAMES = frozenset(
-    {
-        "CON", "PRN", "AUX", "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
-_ALLOWED_HTTPS_HOST_SUFFIXES = (
-    "github.com",
-    "githubusercontent.com",
-    "githubassets.com",
-)
-
-
-def parse_strict_semver(raw: str) -> tuple[int, int, int] | None:
-    match = _SEMVER_RE.match((raw or "").strip())
-    if not match:
-        return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-def is_allowed_release_url(url: str) -> bool:
-    parts = urlsplit((url or "").strip())
-    host = (parts.hostname or "").lower()
-    if parts.scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    if parts.scheme != "https" or not host:
-        return False
-    return any(
-        host == suffix or host.endswith(f".{suffix}")
-        for suffix in _ALLOWED_HTTPS_HOST_SUFFIXES
-    )
-
-
-def validate_safe_relpath(rel_path: str) -> str:
-    norm = rel_path.replace("\\", "/").strip("/")
-    if not norm:
-        raise ValueError("压缩包包含空相对路径")
-    parts = norm.split("/")
-    for part in parts:
-        if not part or part in (".", "..") or ":" in part:
-            raise ValueError(f"压缩包包含非法路径段：{rel_path}")
-        stem = part.split(".", 1)[0].upper()
-        if stem in _WINDOWS_RESERVED_NAMES:
-            raise ValueError(f"压缩包包含 Windows 保留设备名：{rel_path}")
-    if parts[0].lower() in _FORBIDDEN_TOP_DIRS:
-        raise ValueError(f"升级清单不允许覆盖用户数据目录：{parts[0]}")
-    return "/".join(parts)
-
-
-def _is_bin_relpath(rel_path: str) -> bool:
-    return rel_path.lower().startswith("bin/")
 
 
 def _parse_asset_digest(asset: dict[str, Any]) -> str:
@@ -120,124 +71,43 @@ def _parse_asset_digest(asset: dict[str, Any]) -> str:
     return ""
 
 
-def _validate_manifest_header(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    if not isinstance(manifest, dict) or manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
-        raise ValueError(
-            f"更新清单 schema 不匹配：{manifest.get('schema') if isinstance(manifest, dict) else type(manifest).__name__!r}"
-        )
-    git_meta = manifest.get("git")
-    if git_meta is not None:
-        if not isinstance(git_meta, dict) or bool(git_meta.get("dirty")):
-            raise ValueError("拒绝安装来自未提交脏工作区的发行包")
-        if "commit" in git_meta and not str(git_meta.get("commit") or "").strip():
-            raise ValueError("发行清单缺少有效的源码 commit 标识")
-
-    dist_entries = [
-        entry
-        for entry in (manifest.get("files") or [])
-        if isinstance(entry, dict) and entry.get("root") == "dist"
-    ]
-    if not dist_entries:
-        raise ValueError("release-manifest.json 不包含任何 dist 载荷条目")
-    return dist_entries
-
-
 def _local_bin_matches_manifest(
     install_root: Path,
     manifest: dict[str, Any],
     *,
     cancel_ev: threading.Event | None = None,
 ) -> list[tuple[str, str]] | None:
-    """Return verified ``(rel_path, sha256)`` list for `bin/*` if all match locally."""
-    dist_entries = _validate_manifest_header(manifest)
-    bin_entries: list[tuple[str, str]] = []
-    root_resolved = install_root.resolve()
-
-    for entry in dist_entries:
-        rel = validate_safe_relpath(str(entry.get("path") or ""))
-        if not _is_bin_relpath(rel):
-            continue
-        sha = str(entry.get("sha256") or "").strip().lower()
-        if len(sha) != 64:
-            return None
-        bin_entries.append((rel, sha))
-
-    if not bin_entries:
-        return None
-
-    for rel, expected_sha in bin_entries:
+    def _check_cancel() -> None:
         if cancel_ev is not None and cancel_ev.is_set():
             raise JobCancelledError("已取消更新")
-        candidate = install_root / Path(*rel.split("/"))
-        try:
-            if candidate.is_symlink() or not candidate.is_file():
-                return None
-            if not candidate.resolve().is_relative_to(root_resolved):
-                return None
-            if _stream_sha256(candidate) != expected_sha:
-                return None
-        except OSError:
-            return None
-    return bin_entries
+
+    return _raw_local_bin_matches_manifest(
+        install_root,
+        manifest,
+        on_check_cancel=_check_cancel if cancel_ev is not None else None,
+    )
 
 
-def _hydrate_staged_bin(
-    install_root: Path,
-    stage_dir: Path,
-    bin_entries: list[tuple[str, str]],
-) -> None:
-    """Populate `stage_dir/bin/*` from verified local files (hardlink preferred)."""
-    for rel, _sha in bin_entries:
-        src = install_root / Path(*rel.split("/"))
-        dest = stage_dir / Path(*rel.split("/"))
-        if dest.exists() or dest.is_symlink():
-            raise ValueError(f"轻量更新包意外包含 bin 文件：{rel}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(src, dest)
-        except OSError:
-            with src.open("rb") as fin, dest.open("wb") as fout:
-                shutil.copyfileobj(fin, fout, length=1024 * 1024)
-                fout.flush()
-                os.fsync(fout.fileno())
+def _enforce_release_redirect_response(resp: httpx.Response) -> None:
+    if resp.is_redirect:
+        location = resp.headers.get("location") or ""
+        if location:
+            target = urljoin(str(resp.url), location)
+            if not is_allowed_release_url(target):
+                raise ValueError(f"拒绝重定向至非受信任更新地址：{target}")
 
 
-def verify_staged_manifest(staged_dir: Path, manifest: dict[str, Any]) -> list[str]:
-    dist_entries = _validate_manifest_header(manifest)
-
-    index_path = staged_dir / RELEASE_INDEX_NAME
-    if not index_path.is_file():
-        raise ValueError("更新包缺少 release-files.json 文件索引")
-    index_data = json.loads(index_path.read_text(encoding="utf-8"))
-    if not isinstance(index_data, dict) or index_data.get("schema") != RELEASE_INDEX_SCHEMA:
-        raise ValueError("release-files.json schema 无效")
-    raw_files = index_data.get("files")
-    if not isinstance(raw_files, list) or not raw_files:
-        raise ValueError("release-files.json 文件列表为空")
-    indexed_files = [validate_safe_relpath(str(item)) for item in raw_files]
-
-    expected_by_path: dict[str, str] = {}
-    for entry in dist_entries:
-        rel = validate_safe_relpath(str(entry.get("path") or ""))
-        sha = str(entry.get("sha256") or "").strip().lower()
-        if len(sha) != 64:
-            raise ValueError(f"清单条目缺少有效 SHA-256：{rel}")
-        expected_by_path[rel.lower()] = sha
-        fpath = staged_dir / Path(*rel.split("/"))
-        if not fpath.is_file():
-            raise ValueError(f"更新包缺失清单声明的文件：{rel}")
-        actual = _stream_sha256(fpath)
-        if actual != sha:
-            raise ValueError(f"文件 SHA-256 校验失败：{rel}")
-
-    for path in staged_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(staged_dir).as_posix()
-        if rel.lower() not in expected_by_path:
-            raise ValueError(f"更新包包含未在清单登记的额外文件：{rel}")
-
-    return indexed_files
+def _build_release_http_client(
+    snap: Any,
+    *,
+    timeout_s: float,
+    extra_headers: dict[str, str] | None = None,
+) -> httpx.Client:
+    client = build_sync_http_client(snap, timeout_s=timeout_s, extra_headers=extra_headers)
+    hooks = getattr(client, "event_hooks", None)
+    if isinstance(hooks, dict) and isinstance(hooks.get("response"), list):
+        hooks["response"].append(_enforce_release_redirect_response)
+    return client
 
 
 def _read_version_state_file(path: Path) -> dict[str, Any] | None:
@@ -252,12 +122,7 @@ def _read_version_state_file(path: Path) -> dict[str, Any] | None:
 
 def _with_optional_gate(gate_holder: Any | None):
     if gate_holder is not None and hasattr(gate_holder, "gate_lock"):
-        try:
-            return gate_holder.gate_lock(timeout_s=2.0)
-        except Exception:
-            pass
-    from contextlib import nullcontext
-
+        return gate_holder.gate_lock(timeout_s=2.0)
     return nullcontext()
 
 
@@ -588,7 +453,7 @@ class UpdateManager:
         try:
             if not is_allowed_release_url(self.release_api_url):
                 raise ValueError("更新检查地址不在受信任的 GitHub 域名列表中")
-            with build_sync_http_client(
+            with _build_release_http_client(
                 snap,
                 timeout_s=20.0,
                 extra_headers={"Accept": "application/vnd.github+json"},
@@ -707,24 +572,26 @@ class UpdateManager:
             raise AppError("UPDATE_CONFLICT", reason)
 
         with self._lock:
-            if self._state["state"] in ("downloading", "ready"):
-                return dict(self._state)
-            if not self._state.get("update_available"):
-                raise AppError("NO_UPDATE_AVAILABLE", "请先检查并确认存在可用的新版本。")
-            dl_url = str(self._state.get("download_url") or "")
-            man_url = str(self._state.get("manifest_url") or "")
-            sha_url = str(self._state.get("sha256_url") or "")
-            light_dl_url = str(self._state.get("light_download_url") or "")
-            light_sha_url = str(self._state.get("light_sha256_url") or "")
-            if not dl_url or not man_url:
-                raise AppError("MISSING_RELEASE_ASSETS", "该发行版缺少完整的升级压缩包或校验清单。")
-            cancel_ev = threading.Event()
-            self._check_seq += 1
-            self._cancel_event = cancel_ev
-            self._state["state"] = "downloading"
-            self._state["progress"] = 1.0
-            self._state["message"] = "正在下载升级校验清单..."
-            self._state["error_detail"] = ""
+            already_active = self._state["state"] in ("downloading", "ready")
+            if not already_active:
+                if not self._state.get("update_available"):
+                    raise AppError("NO_UPDATE_AVAILABLE", "请先检查并确认存在可用的新版本。")
+                dl_url = str(self._state.get("download_url") or "")
+                man_url = str(self._state.get("manifest_url") or "")
+                sha_url = str(self._state.get("sha256_url") or "")
+                light_dl_url = str(self._state.get("light_download_url") or "")
+                light_sha_url = str(self._state.get("light_sha256_url") or "")
+                if not dl_url or not man_url:
+                    raise AppError("MISSING_RELEASE_ASSETS", "该发行版缺少完整的升级压缩包或校验清单。")
+                cancel_ev = threading.Event()
+                self._check_seq += 1
+                self._cancel_event = cancel_ev
+                self._state["state"] = "downloading"
+                self._state["progress"] = 1.0
+                self._state["message"] = "正在下载升级校验清单..."
+                self._state["error_detail"] = ""
+        if already_active:
+            return self.status()
         self._emit()
 
         try:
@@ -841,7 +708,7 @@ class UpdateManager:
                 target_version = str(self._state.get("latest_version") or "")
 
             indexed_files: list[str] | None = None
-            with build_sync_http_client(snap, timeout_s=120.0) as client:
+            with _build_release_http_client(snap, timeout_s=120.0) as client:
                 man_resp = client.get(man_url)
                 man_resp.raise_for_status()
                 manifest_bytes = man_resp.content
@@ -1009,42 +876,3 @@ class UpdateManager:
                     html_url=self._state.get("html_url") or GITHUB_RELEASES_PAGE_URL,
                 )
             self._emit()
-
-
-def _extract_update_zip_safely(zip_path: Path, stage_dir: Path) -> None:
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    root_resolved = stage_dir.resolve()
-    seen_casefold: set[str] = set()
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if not infos:
-            raise ValueError("更新压缩包为空")
-        parts_all = [Path(i.filename.replace("\\", "/")).parts for i in infos]
-        strip_outer = (
-            all(len(p) > 1 for p in parts_all)
-            and len({p[0].lower() for p in parts_all}) == 1
-            and parts_all[0][0].lower() == "jav-sub"
-        )
-        for info in infos:
-            # Reject symlinks encoded in Unix external_attr.
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise ValueError(f"更新压缩包不允许包含符号链接：{info.filename}")
-            parts = Path(info.filename.replace("\\", "/")).parts
-            if strip_outer:
-                parts = parts[1:]
-            rel = validate_safe_relpath("/".join(parts))
-            key = rel.lower()
-            if key in seen_casefold:
-                raise ValueError(f"更新压缩包存在大小写冲突路径：{rel}")
-            seen_casefold.add(key)
-
-            dest = (root_resolved / Path(*rel.split("/"))).resolve()
-            if not dest.is_relative_to(root_resolved):
-                raise ValueError(f"更新压缩包路径越界：{info.filename}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, dest.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=512 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())

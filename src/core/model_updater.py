@@ -40,13 +40,12 @@ from core.hub import (
     DownloadProgressLogger,
     _find_local_gguf,
     build_sync_http_client,
-    ensure_llama_runtime,
     format_network_error,
     repo_dir_slug,
     resolve_gguf_files,
-    select_runtime_spec,
     stream_download_verified,
 )
+from core.llama_runtime import ensure_llama_runtime, select_runtime_spec
 from core.paths import (
     WorkspacePaths,
     default_paths,
@@ -694,7 +693,7 @@ def ensure_asr_model_pair(
         )
         m_sha = get_cached_file_sha256(paths, m_path, allow_compute=True, cancel_event=cancel_event)
         p_sha = get_cached_file_sha256(paths, p_path, allow_compute=True, cancel_event=cancel_event)
-        return AsrModelPairInfo(repo, model_file, mmproj_file, m_path, p_path, m_sha, p_sha, installed_via="custom", is_custom=True)
+        return AsrModelPairInfo(repo, model_file, mmproj_file, m_path, p_path, m_sha, p_sha, installed_via="custom")
 
     global _ASR_DOWNLOADING
     bundled = get_bundled_asr_spec()
@@ -878,20 +877,7 @@ class AsrModelUpdateManager:
         self._state = _make_state()
 
     def _default_trial_load(self, runtime_dir: Path, model_path: Path, mmproj_path: Path) -> None:
-        snap = self.settings.current()
-        gpu_index, backend, allow_non_amd = _resolve_trial_load_target(self.paths, snap)
-        primary = build_gpu_inventory(snap).primary
-        trial_load_asr_model_subprocess(
-            runtime_dir,
-            model_path,
-            mmproj_path,
-            gpu_index=gpu_index,
-            gpu_device_name=primary.runtime_name if primary is not None else "",
-            expected_gpu_name=primary.name if (primary is not None and backend == "vulkan") else "",
-            expected_gpu_total_mb=primary.total_mb if (primary is not None and backend == "vulkan") else 0,
-            backend=backend,
-            allow_non_amd_vulkan=allow_non_amd,
-        )
+        _run_default_trial_load(self.paths, self.settings.current(), runtime_dir, model_path, mmproj_path)
 
     def _set_candidate_locked(self, candidate: AsrModelTargetSpec | None, explicit: bool) -> None:
         if self._remote_candidate is not candidate or self._remote_candidate_explicit != explicit:
@@ -1283,20 +1269,41 @@ class AsrModelUpdateManager:
                 self._cancel_event = None
 
 
-def _resolve_trial_load_target(paths: WorkspacePaths, snap: ConfigSnapshot) -> tuple[int, str, bool]:
-    """Resolve the formal ASR target `(gpu_index, backend, allow_non_amd_vulkan)` for trial-loading."""
+def _resolve_trial_load_target(paths: WorkspacePaths, snap: ConfigSnapshot) -> tuple[int, str, bool, Any]:
+    """Resolve `(gpu_index, backend, allow_non_amd_vulkan, primary_target)` in a single GPU probe."""
     spec, probed_gpus = select_runtime_spec(snap, paths, probe_hardware=True)
     inventory = build_gpu_inventory(snap, gpus=probed_gpus)
     primary = inventory.primary
     if primary is not None:
-        return (int(primary.device_index), primary.backend, allow_all_vulkan_discrete_devices(snap))
+        return (int(primary.device_index), primary.backend, allow_all_vulkan_discrete_devices(snap), primary)
     backend = spec.backend
     gpu_index = (
         int(probed_gpus[0].index)
         if probed_gpus and getattr(probed_gpus[0], "backend", "") == "cuda"
         else 0
     )
-    return (gpu_index, backend, allow_all_vulkan_discrete_devices(snap))
+    return (gpu_index, backend, allow_all_vulkan_discrete_devices(snap), None)
+
+
+def _run_default_trial_load(
+    paths: WorkspacePaths,
+    snap: ConfigSnapshot,
+    runtime_dir: Path,
+    model_path: Path,
+    mmproj_path: Path,
+) -> None:
+    gpu_idx, eff_backend, allow_non_amd, primary = _resolve_trial_load_target(paths, snap)
+    trial_load_asr_model_subprocess(
+        runtime_dir,
+        model_path,
+        mmproj_path,
+        gpu_index=gpu_idx,
+        gpu_device_name=primary.runtime_name if primary is not None else "",
+        expected_gpu_name=primary.name if (primary is not None and eff_backend == "vulkan") else "",
+        expected_gpu_total_mb=primary.total_mb if (primary is not None and eff_backend == "vulkan") else 0,
+        backend=eff_backend,
+        allow_non_amd_vulkan=allow_non_amd,
+    )
 
 
 def trial_load_asr_model_subprocess(
@@ -1408,19 +1415,7 @@ def _download_verify_and_activate_pair(
         if trial_loader is not None:
             trial_loader(runtime_dir, m_path, p_path)
         else:
-            gpu_idx, eff_backend, allow_non_amd = _resolve_trial_load_target(paths, snap)
-            primary = build_gpu_inventory(snap).primary
-            trial_load_asr_model_subprocess(
-                runtime_dir,
-                m_path,
-                p_path,
-                gpu_index=gpu_idx,
-                gpu_device_name=primary.runtime_name if primary is not None else "",
-                expected_gpu_name=primary.name if (primary is not None and eff_backend == "vulkan") else "",
-                expected_gpu_total_mb=primary.total_mb if (primary is not None and eff_backend == "vulkan") else 0,
-                backend=eff_backend,
-                allow_non_amd_vulkan=allow_non_amd,
-            )
+            _run_default_trial_load(paths, snap, runtime_dir, m_path, p_path)
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("模型更新已取消")
 

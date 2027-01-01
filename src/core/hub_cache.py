@@ -8,7 +8,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.paths import has_reparse_point_between, is_reparse_point
+from core.paths import (
+    has_reparse_point_between,
+    is_reparse_point,
+    normalize_path_set as _normalize_protected_set,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,18 +59,7 @@ class HubObsoleteRevision:
     blob_path: Path | None = None
 
 
-def _normalize_protected_set(paths_set: set[Path]) -> set[str]:
-    out: set[str] = set()
-    for p in paths_set:
-        try:
-            out.add(str(p).lower())
-            out.add(str(p.resolve()).lower())
-        except OSError:
-            out.add(str(p).lower())
-    return out
-
-
-def _scan_dir_lstat_bytes_files(root: Path) -> tuple[int, int]:
+def scan_dir_lstat_bytes_files(root: Path) -> tuple[int, int]:
     if not root.exists() or is_reparse_point(root):
         return (0, 0)
     total_b = 0
@@ -91,6 +84,9 @@ def _scan_dir_lstat_bytes_files(root: Path) -> tuple[int, int]:
         except OSError:
             continue
     return (total_b, total_c)
+
+
+_scan_dir_lstat_bytes_files = scan_dir_lstat_bytes_files
 
 
 _STANDARD_HF_REPO_TOP_ENTRIES = frozenset({"blobs", "refs", "snapshots", ".no_exist"})

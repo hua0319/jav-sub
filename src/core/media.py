@@ -318,6 +318,7 @@ class _RawPcm16Reader:
         self._fh.seek(0, os.SEEK_END)
         self._byte_size = int(self._fh.tell())
         self._fh.seek(0, os.SEEK_SET)
+        # Round up so odd-byte truncated `.pcm` files expose a short final read and fail loudly as AUDIO_CORRUPT.
         self._nframes = (self._byte_size + 1) // 2
         self._pos = 0
 
@@ -1000,6 +1001,12 @@ def load_wav_16k_float32(
 
     if not raw or channels <= 0 or rate <= 0:
         return np.zeros(0, dtype=np.float32)
+
+    if sampwidth > 1 and (len(raw) % sampwidth) != 0:
+        raise AppError(
+            "AUDIO_CORRUPT",
+            f"音频数据字节长度异常（{len(raw)} 字节，非 {sampwidth} 字节采样对齐）。",
+        )
 
     if sampwidth == 2:
         arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0

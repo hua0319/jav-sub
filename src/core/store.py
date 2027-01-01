@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from core.errors import AppError, OutputConflictError
-from pipeline.publisher import peek_generation_archive
+from core.archive import peek_generation_archive
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling", "paused"})
 REORDERABLE_STATUSES = frozenset({"queued", "paused"})
@@ -323,7 +323,7 @@ class JobStore:
         self._init_schema()
         self._epoch = self._advance_epoch() if advance_epoch else self._read_epoch()
         if recover_interrupted:
-            self._recover_interrupted_jobs()
+            self.recover_interrupted_jobs()
 
     @property
     def epoch(self) -> int:
@@ -337,6 +337,18 @@ class JobStore:
     def _tx(self) -> Iterator[None]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
+
+    @contextmanager
+    def _read_tx(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN DEFERRED;")
             try:
                 yield
                 self._conn.execute("COMMIT;")
@@ -477,7 +489,7 @@ class JobStore:
         )
         return not has_live
 
-    def _recover_interrupted_jobs(self) -> None:
+    def recover_interrupted_jobs(self) -> None:
         with self._tx():
             rows = self._conn.execute(
                 f"SELECT job_id, status FROM jobs WHERE status IN {_INFLIGHT_SQL}"
@@ -614,7 +626,7 @@ class JobStore:
             return (result_ids, newly_created, rev)
 
     def list_jobs(self) -> tuple[list[dict[str, Any]], int, int]:
-        with self._lock:
+        with self._read_tx():
             rev = self.current_revision()
             rows = self._conn.execute(
                 "SELECT * FROM jobs ORDER BY "
@@ -628,7 +640,7 @@ class JobStore:
         return ([self._row_to_dict(r) for r in rows], self._epoch, rev)
 
     def get_job(self, job_id: str) -> tuple[dict[str, Any] | None, bool, int, int]:
-        with self._lock:
+        with self._read_tx():
             rev = self.current_revision()
             row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
@@ -637,15 +649,6 @@ class JobStore:
                 ).fetchone()
                 return (None, tomb is not None, self._epoch, rev)
         return (self._row_to_dict(row), False, self._epoch, rev)
-
-    def has_active_jobs(self) -> bool:
-        with self._lock:
-            return (
-                self._conn.execute(
-                    f"SELECT 1 FROM jobs WHERE status IN {_ACTIVE_SQL} LIMIT 1"
-                ).fetchone()
-                is not None
-            )
 
     def has_inflight_jobs(self) -> bool:
         with self._lock:
@@ -1166,11 +1169,13 @@ class JobStore:
 
         new_srt = base_srt
         new_explicit_out = str(base_srt) if keep_explicit else ""
+        base_srt_norm = str(base_srt).lower()
+        in_reserved = bool(active_output_norms and base_srt_norm in active_output_norms)
         if (
             not is_export_retry
             and not keep_explicit
             and eff_on_exists == "rename"
-            and base_srt.exists()
+            and (base_srt.exists() or (orig_on_exists == "rename" and in_reserved))
         ):
             reserved_copy = set(active_output_norms) if active_output_norms is not None else None
             new_srt = compute_unique_output_srt_path(base_srt, reserved_copy)
@@ -1336,6 +1341,49 @@ class JobStore:
             )
             return self._fetch_job_dict(job_id)
 
+    def _collect_retry_failed_plans_in_tx(
+        self,
+        *,
+        backend: str,
+        target_lang: str,
+        max_workers: int,
+        mode: str = "",
+    ) -> tuple[list[tuple[sqlite3.Row, dict[str, Any]]], list[dict[str, str]]]:
+        rows = self._conn.execute(
+            "SELECT * FROM jobs WHERE status IN ('failed', 'export_failed') "
+            "ORDER BY queue_order ASC, rowid ASC"
+        ).fetchall()
+        reserved = self._active_output_norms_in_tx()
+        eligible: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+        skipped: list[dict[str, str]] = []
+        for row in rows:
+            jid = str(row["job_id"])
+            try:
+                plan = self._resolve_retry_plan_from_row(
+                    row,
+                    backend=backend,
+                    target_lang=target_lang,
+                    max_workers=max_workers,
+                    mode=mode,
+                    active_output_norms=reserved,
+                )
+            except AppError as exc:
+                skipped.append({"job_id": jid, "code": exc.code, "reason": exc.user_message})
+                continue
+            norm = str(plan["output_srt_norm"])
+            if norm in reserved:
+                skipped.append(
+                    {
+                        "job_id": jid,
+                        "code": "OUTPUT_CONFLICT",
+                        "reason": f"输出路径冲突：{plan['output_srt']}",
+                    }
+                )
+                continue
+            reserved.add(norm)
+            eligible.append((row, plan))
+        return (eligible, skipped)
+
     def plan_retry_failed(
         self,
         *,
@@ -1345,54 +1393,29 @@ class JobStore:
         mode: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         """Preview bulk retry for all `failed` / `export_failed` jobs ordered by `queue_order ASC`."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE status IN ('failed', 'export_failed') "
-                "ORDER BY queue_order ASC, rowid ASC"
-            ).fetchall()
-            reserved = self._active_output_norms_in_tx()
-            planned: list[dict[str, Any]] = []
-            skipped: list[dict[str, str]] = []
-            for row in rows:
-                jid = str(row["job_id"])
-                try:
-                    plan = self._resolve_retry_plan_from_row(
-                        row,
-                        backend=backend,
-                        target_lang=target_lang,
-                        max_workers=max_workers,
-                        mode=mode,
-                        active_output_norms=reserved,
-                    )
-                except AppError as exc:
-                    skipped.append({"job_id": jid, "code": exc.code, "reason": exc.user_message})
-                    continue
-                norm = str(plan["output_srt_norm"])
-                if norm in reserved:
-                    skipped.append(
-                        {
-                            "job_id": jid,
-                            "code": "OUTPUT_CONFLICT",
-                            "reason": f"输出路径冲突：{plan['output_srt']}",
-                        }
-                    )
-                    continue
-                reserved.add(norm)
-                planned.append(
-                    {
-                        "job_id": jid,
-                        "run_id": str(row["run_id"] or ""),
-                        "previous_status": str(row["status"]),
-                        "is_export_retry": bool(plan["is_export_retry"]),
-                        "mode": str(plan["mode"]),
-                        "backend": str(plan["backend"]),
-                        "target_lang": str(plan["target_lang"]),
-                        "max_workers": int(plan["max_workers"]),
-                        "on_exists": str(plan["on_exists"]),
-                        "output_path": str(plan["output_srt"]),
-                        "queue_order": int(row["queue_order"] or 0),
-                    }
-                )
+        with self._read_tx():
+            eligible, skipped = self._collect_retry_failed_plans_in_tx(
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=max_workers,
+                mode=mode,
+            )
+            planned = [
+                {
+                    "job_id": str(row["job_id"]),
+                    "run_id": str(row["run_id"] or ""),
+                    "previous_status": str(row["status"]),
+                    "is_export_retry": bool(plan["is_export_retry"]),
+                    "mode": str(plan["mode"]),
+                    "backend": str(plan["backend"]),
+                    "target_lang": str(plan["target_lang"]),
+                    "max_workers": int(plan["max_workers"]),
+                    "on_exists": str(plan["on_exists"]),
+                    "output_path": str(plan["output_srt"]),
+                    "queue_order": int(row["queue_order"] or 0),
+                }
+                for row, plan in eligible
+            ]
             return (planned, skipped)
 
     def prepare_retry_failed(
@@ -1407,42 +1430,12 @@ class JobStore:
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]], int]:
         """Atomically retry all `failed` / `export_failed` jobs in original `queue_order`."""
         with self._tx():
-            rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE status IN ('failed', 'export_failed') "
-                "ORDER BY queue_order ASC, rowid ASC"
-            ).fetchall()
-            if not rows:
-                return ([], [], self.current_revision())
-            reserved = self._active_output_norms_in_tx()
-            to_apply: list[tuple[sqlite3.Row, dict[str, Any]]] = []
-            skipped: list[dict[str, str]] = []
-            for row in rows:
-                jid = str(row["job_id"])
-                try:
-                    plan = self._resolve_retry_plan_from_row(
-                        row,
-                        backend=backend,
-                        target_lang=target_lang,
-                        max_workers=max_workers,
-                        mode=mode,
-                        active_output_norms=reserved,
-                    )
-                except AppError as exc:
-                    skipped.append({"job_id": jid, "code": exc.code, "reason": exc.user_message})
-                    continue
-                norm = str(plan["output_srt_norm"])
-                if norm in reserved:
-                    skipped.append(
-                        {
-                            "job_id": jid,
-                            "code": "OUTPUT_CONFLICT",
-                            "reason": f"输出路径冲突：{plan['output_srt']}",
-                        }
-                    )
-                    continue
-                reserved.add(norm)
-                to_apply.append((row, plan))
-
+            to_apply, skipped = self._collect_retry_failed_plans_in_tx(
+                backend=backend,
+                target_lang=target_lang,
+                max_workers=max_workers,
+                mode=mode,
+            )
             if not to_apply:
                 return ([], skipped, self.current_revision())
 

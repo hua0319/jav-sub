@@ -224,7 +224,7 @@ def test_cli_agent_native_run_config_jobs_models_storage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import bootstrap
-    import cli as cli_mod
+    import cli.models as cli_models_mod
     import launcher
     from core.model_updater import AsrModelPairInfo
     from pipeline import publisher as pub_mod
@@ -485,12 +485,12 @@ def test_cli_agent_native_run_config_jobs_models_storage(
     assert mstat["ok"] is True and "runtime" in mstat and "asr" in mstat and "local_llm" in mstat
 
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "ensure_llama_runtime",
         lambda p, s, **kw: (kw["on_status"]("runtime ok"), p.runtime_llama_dir)[1],
     )
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "ensure_asr_model_pair",
         lambda p, s, **kw: (
             kw["on_status"]("asr ok"),
@@ -545,7 +545,8 @@ def test_cli_agent_native_run_config_jobs_models_storage(
 def test_cli_and_pipeline_audit_fixes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import cli as cli_mod
+    import cli.models as cli_models_mod
+    import cli.operations as cli_ops_mod
     from core.errors import AppError
     from core.media import AudioStreamInfo, select_preferred_audio_stream
     from core.model_updater import AsrModelPairInfo
@@ -604,9 +605,9 @@ def test_cli_and_pipeline_audit_fixes(
     assert err_bk["ok"] is False and err_bk["code"] == "INVALID_ARGS"
 
     # `models prepare --set TRANSLATION_BACKEND=openai` also works without duplicate-kwarg TypeError.
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "ensure_asr_model_pair",
         lambda p, _s, **_kw: AsrModelPairInfo(
             "repo", "m.gguf", "p.gguf", p.models_dir / "m.gguf", p.models_dir / "p.gguf", "a", "b"
@@ -697,7 +698,7 @@ def test_cli_and_pipeline_audit_fixes(
     stale = ws.chunks_tmp_dir / "cleanme.tmp"
     stale.parent.mkdir(parents=True, exist_ok=True)
     stale.write_bytes(b"X" * 512)
-    real_clean = cli_mod.clean_storage
+    real_clean = cli_ops_mod.clean_storage
     lock_blocked_peer: list[bool] = []
 
     def _clean_while_probing_lock(*a: Any, **kw: Any) -> dict[str, Any]:
@@ -709,7 +710,7 @@ def test_cli_and_pipeline_audit_fixes(
             lock_blocked_peer.append(True)
         return real_clean(*a, **kw)
 
-    monkeypatch.setattr(cli_mod, "clean_storage", _clean_while_probing_lock)
+    monkeypatch.setattr(cli_ops_mod, "clean_storage", _clean_while_probing_lock)
     assert run_cli(["storage", "clean", "--recommended", "--yes", "--json"], paths=ws) == 0
     _ = capsys.readouterr()
     assert lock_blocked_peer == [True]
@@ -973,11 +974,11 @@ def test_cli_and_pipeline_audit_fixes(
     import types
 
     from asr import worker as worker_mod
-    from core import gpu as gpu_mod
-    from core import hub as hub_mod
+    from core.gpu import discovery as gpu_disc
+    from core import llama_runtime as rt_mod
     from core.errors import FatalCudaError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
-    import cli as cli_mod
+    import app.diagnostics as diag_mod
     import llm.local_server as ls_mod
     from web.runtime import WebRuntime
 
@@ -990,7 +991,7 @@ def test_cli_and_pipeline_audit_fixes(
 
     # R4-4: Forced GPU_BACKEND=cuda with only GTX 1080 Ti fails uniformly in VRAM planner, CLI doctor, and Web runtime.
     snap_forced_cuda = SettingsManager(ws).current().with_overrides(GPU_BACKEND="cuda")
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_legacy])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gtx_legacy])
     with pytest.raises(FatalCudaError, match="不支持 CUDA 13"):
         plan_llama_vram(tmp_path / "missing.gguf", snap_forced_cuda)
 
@@ -998,9 +999,10 @@ def test_cli_and_pipeline_audit_fixes(
     ws_r4.ensure_runtime_dirs()
     r4_settings = SettingsManager(ws_r4)
     r4_settings.save({"GPU_BACKEND": "cuda"})
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gtx_legacy])
-    doc_r4 = cli_mod.build_doctor_report(ws_r4, r4_settings)
+    monkeypatch.setattr(diag_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _s=None: [gtx_legacy])
+    from app.diagnostics import build_doctor_report
+    doc_r4 = build_doctor_report(ws_r4, r4_settings)
     assert doc_r4["ok"] is False and doc_r4["cuda"]["ok"] is False
     assert "不支持 CUDA 13" in doc_r4["cuda"]["warning"]
 
@@ -1014,7 +1016,7 @@ def test_cli_and_pipeline_audit_fixes(
 
     # R4-3: Mixed CUDA0=GTX 1080 Ti + CUDA1=RTX 4060 Ti binds CUDA1 in VRAM planner, llama-server, and ASR worker.
     snap_auto_r4 = SettingsManager(ws).current().with_overrides(GPU_BACKEND="auto")
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_legacy, rtx_modern])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gtx_legacy, rtx_modern])
     plan_mixed_nv = plan_llama_vram(tmp_path / "missing.gguf", snap_auto_r4)
     assert plan_mixed_nv.gpu_index == 1
 
@@ -1025,7 +1027,7 @@ def test_cli_and_pipeline_audit_fixes(
     for dll in ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll", "cublas64_13.dll"):
         (rt_cuda / dll).write_bytes(b"cuda")
     (rt_cuda / "install-meta.json").write_text(
-        json.dumps({"version": hub_mod.PINNED_LLAMACPP_VERSION, "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG, "backend": "cuda"}),
+        json.dumps({"version": rt_mod.PINNED_LLAMACPP_VERSION, "tag": rt_mod.PINNED_LLAMACPP_ABI_TAG, "backend": "cuda"}),
         encoding="utf-8",
     )
     fake_gguf_r4 = ws_r4.models_dir / "fake-hymt3.gguf"
@@ -1110,7 +1112,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify new Agent-Native CLI commands: jobs retry/delete, config test-proxy, models list-api/check/update."""
-    import cli as cli_mod
+    import cli.models as cli_models_mod
     from cli import run_cli
     from core import model_updater as mu_mod
     from core.errors import AppError, JobCancelledError
@@ -1159,9 +1161,11 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
         seen_proxy_overrides.append(proxy_override)
         return _FakeClient(401)
 
+    import app.network as net_mod
+
     # P2-02: JAV_SUB_CLI_PROXY env var must NOT hijack the tested proxy or cause wrong port to be saved.
     monkeypatch.setenv("JAV_SUB_CLI_PROXY", "http://127.0.0.1:8001")
-    monkeypatch.setattr(cli_mod, "build_sync_http_client", _fake_http_client)
+    monkeypatch.setattr(net_mod, "build_sync_http_client", _fake_http_client)
     assert (
         run_cli(
             ["config", "test-proxy", "--protocol", "http", "--host", "127.0.0.1", "--port", "7890", "--json"],
@@ -1196,7 +1200,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     settings.reset(["HF_ENDPOINT"])
 
     monkeypatch.setattr(
-        cli_mod,
+        net_mod,
         "build_sync_http_client",
         lambda _snap, timeout_s=12.0, proxy_override=None: _FakeClient(
             RuntimeError("proxy failed http://alice:supersecret@127.0.0.1:7890")
@@ -1221,7 +1225,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
         seen_api_calls.append((snap.raw("API_KEY") or api_key_override, base_url_override))
         return ["deepseek-chat", "gpt-5.4"]
 
-    monkeypatch.setattr(cli_mod, "fetch_available_models", _fake_fetch_models)
+    monkeypatch.setattr(net_mod, "fetch_available_models", _fake_fetch_models)
     # P1-03: saved API_KEY for provider A must NOT be sent to a different origin without explicit `--set API_KEY=...`.
     settings.save({"OPENAI_COMPATIBILITY_BASE_URL": "https://provider-a.example.com/v1", "API_KEY": "sk-saved-a"})
     assert (
@@ -1310,7 +1314,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
         "download_size_label": "1.5 KB",
         "message": "发现 HF 新版本 (abcdef1)",
     }
-    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+    monkeypatch.setattr(cli_models_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
 
     assert run_cli(["models", "check", "--json"], paths=ws) == 0
     chk = json.loads(capsys.readouterr().out)
@@ -1345,7 +1349,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
             "message": "语音识别模型已更新至 abcdef1，下次任务自动生效",
         }
 
-    monkeypatch.setattr(cli_mod, "apply_asr_model_update", _fake_apply_update)
+    monkeypatch.setattr(cli_models_mod, "apply_asr_model_update", _fake_apply_update)
     assert run_cli(["models", "update", "--json"], paths=ws) == 0
     upd_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert any(ev.get("kind") == "progress" and ev.get("percent") == 50.0 for ev in upd_lines)
@@ -1353,14 +1357,14 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
 
     # Already up-to-date short-circuits cleanly without download.
     uptodate_state = {**avail_state, "state": "up_to_date", "update_available": False, "message": "当前已是推荐版本"}
-    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(uptodate_state), target_spec))
+    monkeypatch.setattr(cli_models_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(uptodate_state), target_spec))
     assert run_cli(["models", "update", "--bundled", "--json"], paths=ws) == 0
     upd_noop = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert upd_noop[-1]["kind"] == "summary" and upd_noop[-1]["already_up_to_date"] is True
 
     # Custom ASR config is rejected with exit 2.
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "check_asr_model_update",
         lambda *_a, **_kw: ({"is_custom": True, "update_available": False, "message": "custom"}, None),
     )
@@ -1368,9 +1372,9 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert json.loads(capsys.readouterr().out)["code"] == "MODEL_CUSTOM_CONFIG"
 
     # Cancellation returns exit 130.
-    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+    monkeypatch.setattr(cli_models_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "apply_asr_model_update",
         lambda *_a, **_kw: (_ for _ in ()).throw(JobCancelledError("cancelled")),
     )
@@ -1636,7 +1640,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
 
     # Silence unused import lint if AppError checked via monkeypatch error path.
     monkeypatch.setattr(
-        cli_mod,
+        net_mod,
         "fetch_available_models",
         lambda *_a, **_kw: (_ for _ in ()).throw(AppError("MODELS_FETCH_FAILED", "HTTP 502")),
     )
@@ -1673,7 +1677,7 @@ def test_cli_jobs_retry_delete_proxy_test_and_models_api_check_update(
     assert call_order == ["ensure_runtime", "before_activate", "trial_load", "before_activate", "manifest"]
 
     # P2-01 mutex: holding `acquire_model_update_lock` blocks BOTH `models update` AND first-time `ensure_asr_model_pair`.
-    monkeypatch.setattr(cli_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
+    monkeypatch.setattr(cli_models_mod, "check_asr_model_update", lambda *_a, **_kw: (dict(avail_state), target_spec))
     with mu_mod.acquire_model_update_lock(ws, timeout_s=0.2):
         assert run_cli(["models", "update", "--json"], paths=ws) == 2
         assert json.loads(capsys.readouterr().out)["code"] == "MODEL_UPDATE_IN_PROGRESS"
@@ -1949,13 +1953,13 @@ def test_long_filename_short_temp_and_export_failed_cli_reexport_rescue(
 def test_audit_cli_workspace_busy_protocol_help_and_readonly_epoch(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    import cli as cli_mod
+    from cli.parser import build_parser
 
     ws = WorkspacePaths(tmp_path / "cli_audit_ws")
     ws.ensure_runtime_dirs()
 
     # 1. `--protocol` help matches VALID_PROXY_PROTOCOLS (no stale `socks5h`).
-    parser = cli_mod._build_parser()
+    parser = build_parser()
     sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
     cfg_parser = sub_actions[0].choices["config"]
     proto_action = next(a for a in cfg_parser._actions if "--protocol" in a.option_strings)
@@ -1975,8 +1979,10 @@ def test_audit_cli_workspace_busy_protocol_help_and_readonly_epoch(
         st_after.close()
 
     # 3. `models prepare` and `run` catch workspace lock RuntimeError and emit structured WORKSPACE_BUSY JSON.
+    from core.paths import WorkspaceInstanceLock
+
     monkeypatch.setattr(
-        cli_mod.WorkspaceInstanceLock,
+        WorkspaceInstanceLock,
         "acquire",
         lambda _self: (_ for _ in ()).throw(RuntimeError("工作区正忙")),
     )
@@ -1994,8 +2000,10 @@ def test_audit_cli_workspace_busy_protocol_help_and_readonly_epoch(
 def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    import cli as cli_mod
-    from core import hub as hub_mod
+    import app.diagnostics as diag_mod
+    import cli.models as cli_models_mod
+    from cli.parser import parse_set_pairs
+    from core import llama_runtime as rt_mod
     from core.gpu import GpuDeviceInfo
     from core.model_updater import AsrModelPairInfo
 
@@ -2012,16 +2020,21 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _ws=None: tmp_path / f"{name}.exe")
+    monkeypatch.setattr(diag_mod, "find_media_tool", lambda name, _ws=None: tmp_path / f"{name}.exe")
     monkeypatch.setattr(
-        cli_mod,
+        diag_mod,
         "select_runtime_spec",
-        lambda _snap, _ws=None, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
+        lambda _snap, _ws=None, **_kw: (rt_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
     )
     monkeypatch.setattr(
-        hub_mod,
+        cli_models_mod,
         "select_runtime_spec",
-        lambda _snap, _ws=None, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
+        lambda _snap, _ws=None, **_kw: (rt_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
+    )
+    monkeypatch.setattr(
+        rt_mod,
+        "select_runtime_spec",
+        lambda _snap, _ws=None, **_kw: (rt_mod.PINNED_VULKAN_RUNTIME, [fake_gpu]),
     )
 
     # 1. External LLAMACPP_SERVER_PATH does NOT mark managed ASR runtime ready, and
@@ -2031,8 +2044,8 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
     sm = SettingsManager(ws)
     sm.save({"LLAMACPP_AUTO_DOWNLOAD": "0", "LLAMACPP_SERVER_PATH": str(ext_srv)})
     snap = sm.current()
-    assert hub_mod.check_llama_runtime_ready(ws, snap, backend="vulkan") == (False, "missing_dir")
-    assert hub_mod.check_llama_runtime_ready(ws, snap, backend="vulkan", require_ggml_dlls=False) == (True, None)
+    assert rt_mod.check_llama_runtime_ready(ws, snap, backend="vulkan") == (False, "missing_dir")
+    assert rt_mod.check_llama_runtime_ready(ws, snap, backend="vulkan", require_ggml_dlls=False) == (True, None)
 
     assert run_cli(["doctor"], paths=ws) == 0
     doc_out = capsys.readouterr().out
@@ -2041,7 +2054,7 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
 
     # 2. `models status` prints localized Chinese missing reason in text mode, raw code in JSON.
     monkeypatch.setattr(
-        cli_mod,
+        diag_mod,
         "check_llama_runtime_ready",
         lambda _ws, _snap, **_kw: (False, "missing_ggml_dlls"),
     )
@@ -2063,9 +2076,9 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
         return p.runtime_llama_dir
 
     asr_called: list[bool] = []
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _cancel_during_runtime)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", _cancel_during_runtime)
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "ensure_asr_model_pair",
         lambda p, _s, **_kw: (
             asr_called.append(True),
@@ -2078,9 +2091,9 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
     assert asr_called == []
 
     # 4. `models prepare` human-readable completion message reflects prepared scope.
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", lambda p, _s, **_kw: p.runtime_llama_dir)
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "resolve_gguf_files",
         lambda p, *_a, **_kw: [p.models_dir / "llm.gguf"],
     )
@@ -2112,17 +2125,17 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
     }
     verify_calls: list[tuple[Path, str]] = []
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "ensure_asr_model_pair",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("runtime-only must not prepare ASR")),
     )
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "resolve_gguf_files",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("runtime-only must not prepare LLM")),
     )
     monkeypatch.setattr(
-        cli_mod,
+        cli_models_mod,
         "verify_llama_runtime_devices",
         lambda rdir, _snap, *, backend: (verify_calls.append((rdir, backend)), [fake_dev])[1],
     )
@@ -2132,7 +2145,7 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
         kw["probe_devices_out"].append(fake_dev)
         return p.runtime_llama_dir
 
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _fresh_install)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", _fresh_install)
     assert run_cli(["models", "prepare", "--runtime-only", "--set", "GPU_BACKEND=vulkan", "--json"], paths=ws) == 0
     rt_fresh = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert rt_fresh["ok"] is True and rt_fresh["runtime_only"] is True
@@ -2148,32 +2161,32 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
         captured_selected.append(kw.get("selected_runtime"))
         return p.runtime_llama_dir
 
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _existing_rt)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", _existing_rt)
     assert run_cli(["models", "prepare", "--runtime-only"], paths=ws) == 0
     rt_txt = capsys.readouterr().out
     assert "本地 Vulkan 推理运行库自检通过" in rt_txt
     assert "AMD Radeon RX 7800 XT" in rt_txt
     assert verify_calls == [(ws.runtime_llama_dir, "vulkan")]
-    assert captured_selected and captured_selected[0] == (hub_mod.PINNED_VULKAN_RUNTIME, [fake_gpu])
+    assert captured_selected and captured_selected[0] == (rt_mod.PINNED_VULKAN_RUNTIME, [fake_gpu])
 
     # 6. Typo in `--set GPU_BACKEND=...` is rejected; mixed-case values normalize cleanly to lowercase.
     assert run_cli(["models", "prepare", "--runtime-only", "--set", "GPU_BACKEND=vulakn", "--json"], paths=ws) == 2
     err_gpu = json.loads(capsys.readouterr().out)
     assert err_gpu["ok"] is False and err_gpu["code"] == "INVALID_ARGS"
-    assert cli_mod._parse_set_pairs(["GPU_BACKEND=Vulkan"]) == {"GPU_BACKEND": "vulkan"}
-    assert cli_mod._parse_set_pairs(["GPU_BACKEND=CUDA"]) == {"GPU_BACKEND": "cuda"}
-    assert sm.current().with_overrides(**cli_mod._parse_set_pairs(["GPU_BACKEND=Vulkan"])).get("GPU_BACKEND") == "vulkan"
-    assert sm.current().with_overrides(**cli_mod._parse_set_pairs(["GPU_BACKEND=CUDA"])).get("GPU_BACKEND") == "cuda"
+    assert parse_set_pairs(["GPU_BACKEND=Vulkan"]) == {"GPU_BACKEND": "vulkan"}
+    assert parse_set_pairs(["GPU_BACKEND=CUDA"]) == {"GPU_BACKEND": "cuda"}
+    assert sm.current().with_overrides(**parse_set_pairs(["GPU_BACKEND=Vulkan"])).get("GPU_BACKEND") == "vulkan"
+    assert sm.current().with_overrides(**parse_set_pairs(["GPU_BACKEND=CUDA"])).get("GPU_BACKEND") == "cuda"
 
     # 7. Real `ensure_llama_runtime` honors `selected_runtime` without re-probing hardware.
     hub_probe_calls: list[int] = []
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "select_runtime_spec",
-        lambda *_a, **_kw: (hub_probe_calls.append(1), (hub_mod.PINNED_CUDA13_RUNTIME, []))[1],
+        lambda *_a, **_kw: (hub_probe_calls.append(1), (rt_mod.PINNED_CUDA13_RUNTIME, []))[1],
     )
-    monkeypatch.setattr(hub_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", hub_mod.ensure_llama_runtime)
+    monkeypatch.setattr(rt_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", rt_mod.ensure_llama_runtime)
     verify_calls.clear()
     assert run_cli(["models", "prepare", "--runtime-only", "--json"], paths=ws) == 0
     rt_reused = json.loads(capsys.readouterr().out.splitlines()[-1])
@@ -2188,7 +2201,7 @@ def test_cli_doctor_status_cancel_scope_and_runtime_only_prepare(
         kw["cancel_event"].set()
         raise FatalCudaError("本地 Vulkan 推理运行库设备自检超时（>45s）")
 
-    monkeypatch.setattr(cli_mod, "ensure_llama_runtime", _cancel_then_timeout)
+    monkeypatch.setattr(cli_models_mod, "ensure_llama_runtime", _cancel_then_timeout)
     assert run_cli(["models", "prepare", "--runtime-only", "--json"], paths=ws) == 130
     cancel_timeout = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert cancel_timeout["ok"] is False and cancel_timeout["code"] == "CANCELLED"

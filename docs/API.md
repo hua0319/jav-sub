@@ -103,6 +103,7 @@
 | `--glossary <文本>` / `--glossary-file <路径>` | 单次传入或从 UTF-8 文件加载词汇表 |
 | `--filter-vocalisations` / `--no-filter-vocalisations` | 单次开启或关闭过滤纯喘息与语气词 |
 | `--strip-punctuation` / `--no-strip-punctuation` | 单次开启或关闭导出 SRT 去除标点（空格替代） |
+| `--wrap-lines` / `--no-wrap-lines` | 单次开启或关闭长字幕自动拆行（默认开启；同时适用于 `jobs reexport`、`jobs mux`、`jobs retranslate` 与 `jobs retry`） |
 | `--set KEY=VALUE`（可重复） | 单次覆盖 `config schema` 中任意配置项 |
 
 ### `doctor` 与 `config`：诊断与配置管理
@@ -135,10 +136,10 @@
 # 读取已完成任务经 SHA-256 校验的结构化双语字幕（schema_version: 1）
 .\jav-sub-cli.cmd jobs subtitles <job_id> --json
 
-# 基于内部归档重新排版并导出 SRT（无需 GPU；未传 --on-exists 时，沿用原路径覆盖，新路径自动编号另存）
-.\jav-sub-cli.cmd jobs reexport <job_id> --mode bilingual --strip-punctuation --output D:\subs\sample-a.bi.srt --json
+# 基于内部归档重新排版并导出 SRT（无需 GPU；支持 --strip-punctuation / --no-wrap-lines；未传 --on-exists 时，沿用原路径覆盖，新路径自动编号另存）
+.\jav-sub-cli.cmd jobs reexport <job_id> --mode bilingual --strip-punctuation --no-wrap-lines --output D:\subs\sample-a.bi.srt --json
 
-# 基于内部归档无损封装 MKV 软字幕（音视频零重编码，不覆盖原视频；支持 zh / bilingual / ja_only / dual 译文+原文双轨）
+# 基于内部归档无损封装 MKV 软字幕（音视频零重编码，不覆盖原视频；支持 zh / bilingual / ja_only / dual 译文+原文双轨及 --strip-punctuation / --no-wrap-lines）
 .\jav-sub-cli.cmd jobs mux <job_id> --mode dual --json
 .\jav-sub-cli.cmd jobs mux <job_id> --mode zh --output-dir D:\mkv --dry-run --json
 
@@ -196,6 +197,7 @@
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 执行成功（含全部按 `--on-exists skip` 跳过） |
+| `1` | 执行期间发生未预期错误（`CLI_EXECUTION_ERROR`） |
 | `2` | 参数错误、未知配置键、任务不存在/未完成、路径冲突、缺少 `--yes`、工作区忙碌或配置文件损坏 |
 | `3` | `doctor` 检测到运行环境未就绪 |
 | `4` | 任务执行、导出或模型下载失败 |
@@ -265,6 +267,7 @@
 | `progress` | number | 当前总进度百分比（`0.0`–`100.0`） |
 | `subtitle_cue_count` | integer \| null | 导出字幕条数 |
 | `archive_available` | boolean | 内部双语归档当前是否可用于读取、重导出或重译 |
+| `archive_has_source` | boolean | 内部归档是否包含源语言原文（可用于重新翻译与原文导出） |
 | `archive_has_translation` | boolean | 内部归档是否包含译文 |
 | `asr_degraded_count` | integer | 归档记录中未完全恢复的语音识别异常区间总数；正常任务、旧归档或非 `done` 任务为 `0` |
 | `asr_degraded_empty_count` | integer | 上述异常区间中未产出有效字幕的数量；Web 任务卡片据此仅在异常任务上显示降级徽标，点开可查看区间时间轴并复制清单 |
@@ -489,7 +492,7 @@ if __name__ == "__main__":
 
 ## 错误码与兼容约定
 
-- **业务错误（`AppError`）**：返回 `{"detail": "可读错误说明", "code": "ERROR_CODE"}`（常见为 `400` / `404` / `409`）。
+- **业务错误（`AppError`）**：返回 `{"detail": "可读错误说明", "code": "ERROR_CODE"}`（常见为 `400` / `404` / `409`；其中 `GPU_VRAM_BELOW_MINIMUM` 表示当前显卡物理显存低于 `GPU_MIN_PHYSICAL_VRAM_MB` 配置门槛，返回 HTTP `400` 且不会误判为硬件故障隔离）。
 - **路径冲突（`OutputConflictError`）**：返回 HTTP `409`，包含 `detail`、`code`、`output_path`、`job_id`。
 - **请求体校验失败**：返回 HTTP `422`（FastAPI / Pydantic 标准格式）。
 - **字段兼容策略**：

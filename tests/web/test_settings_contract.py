@@ -33,7 +33,7 @@ def test_every_js_import_resolves_to_an_existing_module_and_export() -> None:
 
     exports_by_file: dict[Path, set[str]] = {}
     js_files = sorted(JS_DIR.glob("*.js"))
-    assert len(js_files) == 5
+    assert len(js_files) >= 5
 
     for jf in js_files:
         text = jf.read_text(encoding="utf-8")

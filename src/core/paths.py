@@ -132,7 +132,7 @@ def read_app_version(root: Path | None = None) -> str:
             return match.group(1).strip()
     except OSError:
         pass
-    return "1.1.23"
+    return "1.2.0"
 
 
 def read_bundled_release_notes(root: Path | None = None) -> str:
@@ -321,6 +321,40 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 
 def write_text_atomic(path: Path, content: str, *, encoding: str = "utf-8") -> None:
     write_bytes_atomic(path, content.encode(encoding))
+
+
+def move_exclusive_no_overwrite(src: Path, dst: Path) -> None:
+    """Atomically move `src` to `dst` without overwriting; raises `FileExistsError` if `dst` exists."""
+    if os.name == "nt":
+        # Windows `MoveFileW` (`os.rename`) fails atomically with `FileExistsError` when `dst` exists
+        # across NTFS, exFAT, FAT32, and SMB/NAS shares, without ever falling back to `os.replace()`.
+        last_perm: PermissionError | None = None
+        for attempt in range(4):
+            try:
+                os.rename(src, dst)
+                return
+            except FileExistsError:
+                raise
+            except PermissionError as exc:
+                last_perm = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_perm is not None:
+            raise last_perm
+        return
+    os.link(src, dst)
+    src.unlink(missing_ok=True)
+
+
+def normalize_path_set(paths_set: Any) -> set[str]:
+    """Normalize a collection of `Path` objects into lowercase raw + resolved path strings."""
+    out: set[str] = set()
+    for p in paths_set:
+        out.add(str(p).lower())
+        try:
+            out.add(str(p.resolve()).lower())
+        except OSError:
+            pass
+    return out
 
 
 def find_windows_system_exe(

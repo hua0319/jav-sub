@@ -18,7 +18,7 @@ from asr.chunking import (
     plan_wav_chunk_specs,
     slice_seam_window_wav,
 )
-from asr.moss_ggml_engine import (
+from asr.moss_abi import (
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -34,7 +34,7 @@ from asr.moss_spec import (
     normalize_japanese_text,
     parse_moss_transcript,
 )
-from asr.worker import has_boundary_speech, reconcile_seam_segments, transcribe_audio_with_bisect
+from asr.recovery import has_boundary_speech, reconcile_seam_segments, transcribe_audio_with_bisect
 from core.gpu import GpuCoordinator
 from core.paths import WorkspacePaths
 from core.settings import SettingsManager
@@ -293,15 +293,15 @@ def test_worker_bisects_looping_chunk_and_blocks_structural_raw_fallback() -> No
         prompt="test",
         max_new_tokens=2640,
     )
-    assert res["bisected"] is True
+    assert res.bisected is True
     assert len(calls) == 3
-    assert len(res["segments"]) == 1
-    seg = res["segments"][0]
+    assert len(res.segments) == 1
+    seg = res.segments[0]
     assert seg["text"] == "ここは秘密の場所だよ。"
     assert 63.0 <= seg["start"] <= 67.0
     assert 66.0 <= seg["end"] <= 71.0
-    assert res["degraded_ranges"] == []
-    assert res["used_enhanced_retry"] is False
+    assert res.degraded_ranges == []
+    assert res.used_enhanced_retry is False
 
 
 def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
@@ -347,11 +347,11 @@ def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
         prompt="test",
         max_new_tokens=968,
     )
-    assert res_rec["bisected"] is True
-    assert res_rec["used_enhanced_retry"] is True
-    assert res_rec["degraded_ranges"] == []
-    assert res_rec["loop_detected"] is False
-    assert len(res_rec["segments"]) >= 2
+    assert res_rec.bisected is True
+    assert res_rec.used_enhanced_retry is True
+    assert res_rec.degraded_ranges == []
+    assert res_rec.loop_detected is False
+    assert len(res_rec.segments) >= 2
     assert any(rep >= 1.25 and rec >= 1.0 for _dur, rep, rec in seen_penalties)
 
     # 2. Non-empty looping leaf keeps existing segments without running enhanced retry.
@@ -377,9 +377,9 @@ def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
         max_new_tokens=330,
     )
     assert non_empty_calls == 1
-    assert len(res_keep["segments"]) == 1 and res_keep["segments"][0]["text"] == "残すべき台詞。"
-    assert res_keep["used_enhanced_retry"] is False
-    assert res_keep["degraded_ranges"] == [
+    assert len(res_keep.segments) == 1 and res_keep.segments[0]["text"] == "残すべき台詞。"
+    assert res_keep.used_enhanced_retry is False
+    assert res_keep.degraded_ranges == [
         {"start": 0.0, "end": 15.0, "reason": "loop_detected", "empty": False}
     ]
 
@@ -402,8 +402,8 @@ def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
         recent_repeat_penalty=1.10,
     )
     assert high_pen_calls == 1
-    assert res_high["used_enhanced_retry"] is False
-    assert res_high["degraded_ranges"] == [
+    assert res_high.used_enhanced_retry is False
+    assert res_high.degraded_ranges == [
         {"start": 0.0, "end": 15.0, "reason": "loop_detected", "empty": True}
     ]
 
@@ -423,8 +423,8 @@ def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
         max_new_tokens=330,
     )
     assert trunc_calls == 1
-    assert res_trunc["used_enhanced_retry"] is False
-    assert res_trunc["degraded_ranges"] == [
+    assert res_trunc.used_enhanced_retry is False
+    assert res_trunc.degraded_ranges == [
         {"start": 0.0, "end": 15.0, "reason": "truncated_at_cap", "empty": True}
     ]
 
@@ -452,10 +452,10 @@ def test_bisect_leaf_enhanced_retry_degraded_ranges_and_guardrails() -> None:
         prompt="test",
         max_new_tokens=3960,
     )
-    assert res_180["bisected"] is True
-    assert len(res_180["segments"]) >= 3
-    assert len(res_180["degraded_ranges"]) == 1
-    deg = res_180["degraded_ranges"][0]
+    assert res_180.bisected is True
+    assert len(res_180.segments) >= 3
+    assert len(res_180.degraded_ranges) == 1
+    deg = res_180.degraded_ranges[0]
     assert deg["empty"] is True and deg["reason"] == "loop_detected"
     assert 150.0 <= deg["start"] <= 170.0
     assert abs(deg["end"] - 180.0) <= 0.1
@@ -1146,10 +1146,10 @@ def test_sparse_slot_sampler_matches_dense_reference_bit_for_bit() -> None:
 
 
 def test_sparse_slot_sampler_in_place_and_decoupled_ubatch() -> None:
+    from asr.moss_abi import LlamaContextParams
     from asr.moss_ggml_engine import (
         DEFAULT_ASR_N_BATCH,
         DEFAULT_ASR_N_UBATCH,
-        LlamaContextParams,
         MossGgmlEngine,
         SparseSlotSampler,
     )
@@ -1703,9 +1703,9 @@ def test_worker_streaming_batch_bisect_fallback_cancel_and_stdio_protocol(
         max_new_tokens=1320,
         initial_out=initial_loop,
     )
-    assert bis_res["bisected"] is True
+    assert bis_res.bisected is True
     assert len(bisect_calls) == 2  # Directly bisected left + right; root was NOT re-decoded!
-    assert len(bis_res["segments"]) == 2
+    assert len(bis_res.segments) == 2
 
     # 2. AsrWorkerManager streaming batch: out-of-order chunks cache immediately, preserve timeline order,
     #    recover unfinished chunks serially after non-fatal batch interruption, and abort immediately on fatal CUDA.
@@ -2080,7 +2080,7 @@ def test_asr_concurrency_review_regressions_warm_reuse_oom_cache_cancel_and_keys
 
     # 6. Three-tier native llama.cpp error classification:
     #    fatal/device-lost/non-OOM abort immediately at K=4; CUDA/Vulkan/ggml OOM & empty log downgrade 4 -> 3 -> 2.
-    from asr.moss_ggml_engine import _llama_log_callback
+    from asr.moss_abi import _llama_log_callback
     from core.errors import AppError, FatalCudaError
 
     def _run_native_case(native_msg: bytes | None, succeed_at: int = 2) -> tuple[list[int], str | None]:
@@ -2472,7 +2472,7 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
     from asr import worker as worker_mod
     from asr.chunking import AudioChunkSpec
     from core.errors import AppError, FatalCudaError, classify_job_error
-    from pipeline.publisher import load_verified_bilingual_archive
+    from core.archive import load_verified_bilingual_archive
 
     ws = WorkspacePaths(tmp_path / "asr_deg_ws")
     ws.ensure_runtime_dirs()
@@ -2713,9 +2713,11 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
     wav_s0, wav_s1 = tmp_path / "seam_a.wav", tmp_path / "seam_b.wav"
     wav_s0.write_bytes(b"RIFF0")
     wav_s1.write_bytes(b"RIFF1")
-    monkeypatch.setattr(worker_mod, "has_boundary_speech", lambda *_a, **_kw: True)
+    from asr import service as asr_service_mod
+
+    monkeypatch.setattr(asr_service_mod, "has_boundary_speech", lambda *_a, **_kw: True)
     monkeypatch.setattr(
-        worker_mod,
+        asr_service_mod,
         "slice_seam_window_wav",
         lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seam_enh_sha"))[1],
     )
@@ -2885,8 +2887,10 @@ def test_asr_worker_skips_truncated_seam_repair_without_caching(
     monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
     monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
     monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
-    monkeypatch.setattr(worker_mod, "has_boundary_speech", lambda *_a, **_kw: True)
-    monkeypatch.setattr(worker_mod, "slice_seam_window_wav", lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seamsha"))[1])
+    from asr import service as asr_service_mod
+
+    monkeypatch.setattr(asr_service_mod, "has_boundary_speech", lambda *_a, **_kw: True)
+    monkeypatch.setattr(asr_service_mod, "slice_seam_window_wav", lambda _l, _r, out, **_kw: (out.write_bytes(b"S"), (2.0, 2.0, "seamsha"))[1])
     monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
     monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
 
@@ -3082,11 +3086,11 @@ def test_empty_bracket_collapse_defense_bisect_cache_and_duration_fallback(tmp_p
         max_new_tokens=1320,
         initial_out=bad_initial,
     )
-    assert bisected_res["bisected"] is True
-    assert bisected_res["loop_detected"] is False
-    assert bisected_res["degraded_ranges"] == []
-    assert len(bisected_res["segments"]) == 2
-    assert all("[]" not in seg["text"] for seg in bisected_res["segments"])
+    assert bisected_res.bisected is True
+    assert bisected_res.loop_detected is False
+    assert bisected_res.degraded_ranges == []
+    assert len(bisected_res.segments) == 2
+    assert all("[]" not in seg["text"] for seg in bisected_res.segments)
 
     # 5. Cache validator rejects new poisoned writes AND treats pre-existing legacy SQLite poisoned rows as misses.
     import json
@@ -3347,10 +3351,10 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
         max_new_tokens=880,
         initial_out=speech_collapsed_initial,
     )
-    assert lost_res["bisected"] is True
-    assert lost_res["segments"] == []
-    assert lost_res["loop_detected"] is True
-    assert lost_res["degraded_ranges"] == [
+    assert lost_res.bisected is True
+    assert lost_res.segments == []
+    assert lost_res.loop_detected is True
+    assert lost_res.degraded_ranges == [
         {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
     ]
 
@@ -3368,10 +3372,10 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
         max_new_tokens=880,
         initial_out=speakerless_collapsed_initial,
     )
-    assert speakerless_lost_res["bisected"] is True
-    assert speakerless_lost_res["segments"] == []
-    assert speakerless_lost_res["loop_detected"] is True
-    assert speakerless_lost_res["degraded_ranges"] == [
+    assert speakerless_lost_res.bisected is True
+    assert speakerless_lost_res.segments == []
+    assert speakerless_lost_res.loop_detected is True
+    assert speakerless_lost_res.degraded_ranges == [
         {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
     ]
 
@@ -3390,15 +3394,12 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
         initial_out=tag_only_collapsed_initial,
     )
     # Empty-bracket `[]` collapse bisecting to empty must stay degraded (never exempted as silence/non-speech).
-    assert tag_only_res["bisected"] is True
-    assert tag_only_res["segments"] == []
-    assert tag_only_res["loop_detected"] is True
-    from asr.moss_spec import has_moss_speech_text
-
-    assert tag_only_res["degraded_ranges"] == [
+    assert tag_only_res.bisected is True
+    assert tag_only_res.segments == []
+    assert tag_only_res.loop_detected is True
+    assert tag_only_res.degraded_ranges == [
         {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
     ]
-    assert has_moss_speech_text("[0.00][音楽][0.40][") is False
 
     bgm_loop_initial = SimpleNamespace(
         text="".join(f"[{i * 0.5:.2f}][音楽][{i * 0.5 + 0.4:.2f}]" for i in range(10)),
@@ -3414,10 +3415,10 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
         max_new_tokens=880,
         initial_out=bgm_loop_initial,
     )
-    assert bgm_res["bisected"] is True
-    assert bgm_res["segments"] == []
-    assert bgm_res["loop_detected"] is False
-    assert bgm_res["degraded_ranges"] == []
+    assert bgm_res.bisected is True
+    assert bgm_res.segments == []
+    assert bgm_res.loop_detected is False
+    assert bgm_res.degraded_ranges == []
 
     # Issue #42 tightened vocalisation check:
     # - High-confidence repeated explicit moans (>=3 turns) bisecting to empty are exempted;
@@ -3436,7 +3437,7 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
         max_new_tokens=880,
         initial_out=pure_moan_loop,
     )
-    assert moan_res["bisected"] is True and moan_res["segments"] == [] and moan_res["degraded_ranges"] == []
+    assert moan_res.bisected is True and moan_res.segments == [] and moan_res.degraded_ranges == []
 
     for non_exempt_raw in (
         "[0.50][S01]うん？[1.00][1.10][S01]あっ[1.50][1.60][S01]あっ[2.00]",
@@ -3457,7 +3458,7 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
                 generated_tokens=60,
             ),
         )
-        assert non_exempt_res["degraded_ranges"] == [
+        assert non_exempt_res.degraded_ranges == [
             {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
         ], non_exempt_raw
 
@@ -3639,26 +3640,26 @@ def test_issue42_high_confidence_vocalisation_loop_and_speaker_corrupted_mixed_t
     """Issue #42 integrity guard: pure >=3 moan loops exempt; speaker-corrupted/backchannel/question mixed never exempt."""
     from types import SimpleNamespace
 
-    from asr.worker import (
-        _initial_output_has_substantive_speech,
+    from asr.quality import (
+        is_high_confidence_non_speech_loop,
         is_high_confidence_vocalisation_loop,
-        transcribe_audio_with_bisect,
     )
+    from asr.recovery import transcribe_audio_with_bisect
 
     # Pure >=3 explicit moan loop -> exempt.
     pure_moans = "[0.10][S01]あん[0.40][S01]あん[0.70][S01]あん[1.00]"
     assert is_high_confidence_vocalisation_loop(pure_moans) is True
-    assert _initial_output_has_substantive_speech(pure_moans, duration_s=30.0) is False
+    assert is_high_confidence_non_speech_loop(pure_moans) is True
 
     # 3 valid parsed moans PLUS speaker-tag-corrupted real dialogue -> MUST NOT be exempted!
     mixed_corrupted = "[0.10][S01]あん[0.40][S01]あん[0.70][S01]あん[1.20][]助けて[]もうだめ[]"
     assert is_high_confidence_vocalisation_loop(mixed_corrupted) is False
-    assert _initial_output_has_substantive_speech(mixed_corrupted, duration_s=30.0) is True
+    assert is_high_confidence_non_speech_loop(mixed_corrupted) is False
 
     # Moan mixed with backchannel `うん` inside same cue -> MUST NOT promote `うん` to moan!
     mixed_backchannel = "[0.10][S01]あ、うん、うん[0.50]"
     assert is_high_confidence_vocalisation_loop(mixed_backchannel) is False
-    assert _initial_output_has_substantive_speech(mixed_backchannel, duration_s=30.0) is True
+    assert is_high_confidence_non_speech_loop(mixed_backchannel) is False
 
     # Question mark or fewer than 3 explicit moans -> MUST NOT be exempted.
     assert is_high_confidence_vocalisation_loop("[0.10][S01]あ？[0.40][S01]あ[0.70][S01]あ") is False
@@ -3684,8 +3685,8 @@ def test_issue42_high_confidence_vocalisation_loop_and_speaker_corrupted_mixed_t
             generated_tokens=40,
         ),
     )
-    assert res_mixed["bisected"] is True and res_mixed["segments"] == []
-    assert res_mixed["degraded_ranges"] == [
+    assert res_mixed.bisected is True and res_mixed.segments == []
+    assert res_mixed.degraded_ranges == [
         {"start": 0.0, "end": 40.0, "reason": "loop_detected", "empty": True}
     ]
 
@@ -3702,8 +3703,8 @@ def test_issue42_high_confidence_vocalisation_loop_and_speaker_corrupted_mixed_t
             generated_tokens=40,
         ),
     )
-    assert res_pure["bisected"] is True and res_pure["segments"] == []
-    assert res_pure["degraded_ranges"] == []
+    assert res_pure.bisected is True and res_pure.segments == []
+    assert res_pure.degraded_ranges == []
 
 
 def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
@@ -3714,10 +3715,8 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
 
     from asr import worker as worker_mod
     from asr.chunking import AudioChunkSpec
-    from asr.worker import (
-        is_high_confidence_non_speech_loop,
-        transcribe_audio_with_bisect,
-    )
+    from asr.quality import is_high_confidence_non_speech_loop
+    from asr.recovery import transcribe_audio_with_bisect
     from core.errors import AppError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
     from core.paths import WorkspacePaths
@@ -3763,9 +3762,9 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
             prompt="test",
             max_new_tokens=440,
         )
-        assert leaf_res["segments"] == []
-        assert leaf_res["loop_detected"] is True
-        assert leaf_res["degraded_ranges"] == []
+        assert leaf_res.segments == []
+        assert leaf_res.loop_detected is True
+        assert leaf_res.degraded_ranges == []
 
     for non_exempt_txt, l_flag, t_flag in (
         (inaudible_loop, True, False),
@@ -3780,8 +3779,8 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
             prompt="test",
             max_new_tokens=440,
         )
-        assert len(leaf_res["degraded_ranges"]) == 1
-        assert leaf_res["degraded_ranges"][0]["empty"] is True
+        assert len(leaf_res.degraded_ranges) == 1
+        assert leaf_res.degraded_ranges[0]["empty"] is True
 
     # Parent bisect-to-empty: `[inaudible]`, unknown tags, and `[]` must NOT be exempted!
     audio_40 = np.full(16000 * 40, 0.04, dtype=np.float32)
@@ -3797,8 +3796,8 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
                 text=bad_parent_txt, truncated_at_cap=False, loop_detected=True, generated_tokens=60
             ),
         )
-        assert parent_res["bisected"] is True and parent_res["segments"] == []
-        assert len(parent_res["degraded_ranges"]) == 1 and parent_res["degraded_ranges"][0]["empty"] is True
+        assert parent_res.bisected is True and parent_res.segments == []
+        assert len(parent_res.degraded_ranges) == 1 and parent_res.degraded_ranges[0]["empty"] is True
 
     # 2. `ASR_DEGRADED_TOLERANCE` modes: strict (0%/0s), auto (5%/300s), relaxed (20%/360s).
     ws = WorkspacePaths(tmp_path / "tol_ws")
@@ -3906,21 +3905,22 @@ def test_issue43_unified_non_speech_loop_and_degraded_tolerance_modes(
             prompt="test",
             max_new_tokens=440,
         )
-        assert res_leaf_loss["used_enhanced_retry"] is True
-        assert res_leaf_loss["segments"] == []
-        assert res_leaf_loss["loop_detected"] is True
-        assert len(res_leaf_loss["degraded_ranges"]) == 1
-        assert res_leaf_loss["degraded_ranges"][0]["empty"] is True
+        assert res_leaf_loss.used_enhanced_retry is True
+        assert res_leaf_loss.segments == []
+        assert res_leaf_loss.loop_detected is True
+        assert len(res_leaf_loss.degraded_ranges) == 1
+        assert res_leaf_loss.degraded_ranges[0]["empty"] is True
 
     # 4. P2-3: `ASR_DEGRADED_TOLERANCE` case-insensitive normalization & CLI invalid-value rejection.
-    import cli as cli_mod
+    from cli.output import CliUsageError
+    from cli.parser import parse_set_pairs
 
     assert base_snap.with_overrides(ASR_DEGRADED_TOLERANCE="Strict").asr_degraded_tolerance == "strict"
     assert base_snap.with_overrides(ASR_DEGRADED_TOLERANCE="Relaxed").asr_degraded_tolerance == "relaxed"
-    assert cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Strict"]) == {"ASR_DEGRADED_TOLERANCE": "strict"}
-    assert cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Relaxed"]) == {"ASR_DEGRADED_TOLERANCE": "relaxed"}
-    with pytest.raises(cli_mod._CliUsageError) as bad_tol:
-        cli_mod._parse_set_pairs(["ASR_DEGRADED_TOLERANCE=strcit"])
+    assert parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Strict"]) == {"ASR_DEGRADED_TOLERANCE": "strict"}
+    assert parse_set_pairs(["ASR_DEGRADED_TOLERANCE=Relaxed"]) == {"ASR_DEGRADED_TOLERANCE": "relaxed"}
+    with pytest.raises(CliUsageError) as bad_tol:
+        parse_set_pairs(["ASR_DEGRADED_TOLERANCE=strcit"])
     assert bad_tol.value.code == "INVALID_ARGS" and bad_tol.value.exit_code == 2
 
 

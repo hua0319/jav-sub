@@ -124,11 +124,11 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ### 显卡不可用或显存不足
 
-语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。显卡物理显存门槛为 **≥ 8 GB**（`GPU_MIN_PHYSICAL_VRAM_MB` 默认 `7168`，可兼容实际报告 `7949–8192 MiB` 的各类 8 GB 显卡）。如需在不下载模型的情况下单独验证运行库与显卡驱动自检，可执行 `.\jav-sub-cli.cmd models prepare --runtime-only`（支持 `--set GPU_BACKEND=vulkan --json`）。
+语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。支持 **6 GB 及以上**独立显卡（`GPU_MIN_PHYSICAL_VRAM_MB` 默认 `5120`，如需进一步放宽可设为更低值或 `0` 关闭门槛）；6 GB 显卡建议使用仅日文模式或 API 翻译，本地 7B 翻译（`Hy-MT3-7B Q4`）推荐 **8 GB 及以上**显存（界面会提示本地翻译显存建议但不拦截）。如需在不下载模型的情况下单独验证运行库与显卡驱动自检，可执行 `.\jav-sub-cli.cmd models prepare --runtime-only`（支持 `--set GPU_BACKEND=vulkan --json`）。
 
 ### 多显卡并行调度
 
-机器装有多张符合显存门槛（≥ 8 GB）的同后端独立显卡（如双 Intel Arc A770 或双 NVIDIA 独显）时，桌面端队列与 CLI 批处理均默认启用**任务级多卡并行**：全队共享统一 FIFO 队列，每张空闲显卡按队首顺序自动领取并独立执行一个完整任务（各自拥有独立的识别进程、本地翻译实例与显存调度，不跨卡拆模型）；单卡机器保持原样单路执行。
+机器装有多张符合显存门槛（默认 ≥ 6 GB）的同后端独立显卡（如双 Intel Arc A770 或双 NVIDIA 独显）时，桌面端队列与 CLI 批处理均默认启用**任务级多卡并行**：全队共享统一 FIFO 队列，每张空闲显卡按队首顺序自动领取并独立执行一个完整任务（各自拥有独立的识别进程、本地翻译实例与显存调度，不跨卡拆模型）；单卡机器保持原样单路执行。
 
 - `GPU_MAX_WORKERS`：多卡并行任务数上限（默认 `auto`，按检测到的合资格独立显卡数量自动启用；可在 `config/config.json` 或 CLI `--set` 中设为 `1`–`8`，设为 `1` 可随时限制为单卡运行）。
 
@@ -145,6 +145,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 - `AUDIO_PREFETCH_CONCURRENCY`：批量队列与 CLI 批处理的后台音频预提取并发数（默认 `auto`）。`auto` 模式下检测到 UNC / 映射网络盘，或本轮实测某来源提取明显较慢时自动开启单路预取，使后续任务的音频提取与当前任务的 GPU 推理重叠，本地快盘默认关闭；设为 `0` 完全关闭；若使用支持多连接叠加带宽的云盘或高速存储，可在 `config/config.json` 或 CLI `--set` 中手动设为 `1`–`3`（严格限制并发提取与待消费临时音频总数，并额外保留至少 2 GiB 磁盘余量）。
 - `SUBTITLE_FILTER_VOCALISATIONS`：设为 `"1"` 开启纯喘息 / 语气词过滤（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；在分句后、翻译与排版前生效，保留独立回答、问句及正常对白，规则阈值位于 `src/subtitles/vocalisation.py` 顶部常量。
 - `SUBTITLE_STRIP_PUNCTUATION`：设为 `"1"` 开启导出 SRT 时去除标点符号并以空格替代（默认 `"0"` 关闭，也可在控制台左侧 **翻译设置** 中直接切换）；仅作用于导出排版，保留内部归档原文，切换后可直接对已完成任务执行 **重新导出** 即时生效。
+- `SUBTITLE_WRAP_LINES`：控制导出 SRT 时是否按长度自动将较长字幕拆分为两行（默认 `"1"` 开启，设为 `"0"` 关闭后长字幕保持单行，仍保留双语上下行与双人对话换行，也可在控制台左侧 **翻译设置** 中直接切换）；仅作用于导出与 MKV 封装排版，保留内部归档原文，切换后可直接 **重新导出** 即时生效。
 
 ### 取消任务与 GPU 释放
 
@@ -188,7 +189,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 | --- | --- | --- |
 | 所选输出目录 | 导出的 `.srt`（仅日文为 `.ja.srt`） | 留空时保存在视频同目录，不受存储清理影响 |
 | `config/config.json` | 持久化设置（API Key、代理、高级参数） | 升级保留，请勿公开分享 |
-| `logs/` | 进程日志、识别/翻译子进程日志与任务 `.run.log` | 排查报错时查看；可在「存储与清理」中按 7 天前清理 `.log` 文件 |
+| `logs/` | 进程日志（`app-<PID>.log`）、识别/翻译子进程日志（`asr-worker-*.log`、`llamacpp_server*.log`）与单任务日志（`logs/jobs/<job_id>/*.run.log`） | 排查报错时查看；可在「存储与清理」中按 7 天前清理 `.log` 文件 |
 | `outputs/` | 历史任务归档（SRT、`.bilingual.json`、`.run.log`） | 删除任务卡不删归档，可通过「存储与清理」按清单安全清理 |
 | `cache/` | 任务状态库（`cache/web/state.db`）、单文件语音识别缓存（`cache/asr/chunks.db`，自动 LRU 上限 50,000 条 / 512 MB）与翻译缓存（`cache/llm/`） | 升级保留，用于中断续跑与复译复用；旧版 `v1.1.x` 识别 JSON 命中后会自动迁入 SQLite；发布版同步依赖不再沉淀 `cache/uv/` |
 | `models/` | 受管模型权重（`asr-managed/`、`hub/`）与推理运行库（`runtime/llama-cpp/`） | 升级保留，详见 [模型目录说明](../models/README.md) |
@@ -196,7 +197,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 ## 配置校验
 
-`config/config.json` 使用标准 JSON 对象格式，未填写项使用默认值；同名进程环境变量优先于 `config/config.json`。若配置文件格式损坏，界面日志与 `doctor` 会明确提示错误，保存设置时不会覆盖损坏的原文件；数值越界或文本超长会自动修正并在日志中提示。保存设置时会自动清理已废弃的旧配置键，并拒绝写入未知配置项。
+`config/config.json` 使用标准 JSON 对象格式，未填写项使用默认值；同名进程环境变量优先于 `config/config.json`（其中进程环境变量 `API_KEY` / `OPENAI_API_KEY` 仅绑定到同环境声明的 `OPENAI_COMPATIBILITY_BASE_URL` 或默认端点来源，不会跨源发送给 `config/config.json` 中切换后的其他服务商地址）。若配置文件格式损坏，界面日志与 `doctor` 会明确提示错误，保存设置时不会覆盖损坏的原文件；数值越界或文本超长会自动修正并在日志中提示。保存设置时会自动清理已废弃的旧配置键，并拒绝写入未知配置项。
 
 ## 从源码运行
 
@@ -218,6 +219,6 @@ uv run --no-sync python launcher.py
 
 ## 反馈问题
 
-请在 [GitHub Issues](https://github.com/jaykwok/jav-sub/issues) 提交反馈，说明所用模式与复现步骤，并附上 `logs/` 中对应的 `.run.log`、`app-<PID>.log` 或 `asr-worker-*.log` 报错片段。
+请在 [GitHub Issues](https://github.com/jaykwok/jav-sub/issues) 提交反馈，说明所用模式与复现步骤，并附上 `logs/jobs/` 中对应的 `.run.log`，或 `logs/` 下的 `app-<PID>.log`、`asr-worker-*.log`、`llamacpp_server*.log` 报错片段。
 
 > 提交反馈时请勿附带 API Key 或 `config/config.json`。

@@ -241,11 +241,12 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
 
     sample_video = tmp_path / "sample-a.mp4"
     sample_video.write_bytes(b"fake-video-content")
+    import app.network as net_mod
     import web.app as web_app_mod
 
     monkeypatch.setattr(web_app_mod, "pick_native_videos", lambda: [str(sample_video)])
     monkeypatch.setattr(
-        web_app_mod,
+        net_mod,
         "fetch_available_models",
         lambda *_a, **_kw: ["deepseek/deepseek-v4-flash", "openai/gpt-5.2-mini"],
     )
@@ -478,6 +479,23 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                         " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中'"
                     ) is True
                     assert await _eval("(async () => (await (await fetch('/api/settings')).json()).strip_punctuation)()") is False
+
+                    # Verify wrap-lines switch defaults ON, persists immediately, and updates summary tag only when OFF.
+                    assert await _eval("document.getElementById('wrap-lines').checked") is True
+                    await _eval("document.getElementById('wrap-lines').click()")
+                    assert await _wait_until(
+                        "!document.getElementById('wrap-lines').disabled"
+                        " && document.getElementById('wrap-lines').checked === false"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中 · 不拆行'"
+                    ) is True
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).wrap_lines)()") is False
+                    await _eval("document.getElementById('wrap-lines').click()")
+                    assert await _wait_until(
+                        "!document.getElementById('wrap-lines').disabled"
+                        " && document.getElementById('wrap-lines').checked === true"
+                        " && document.getElementById('translation-summary-tag').textContent === '本地 · 繁中'"
+                    ) is True
+                    assert await _eval("(async () => (await (await fetch('/api/settings')).json()).wrap_lines)()") is True
 
                     t0 = await _eval("document.documentElement.dataset.theme || 'light'")
                     await _eval("document.getElementById('btn-theme-toggle').click()")

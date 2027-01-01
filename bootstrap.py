@@ -16,6 +16,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,8 +35,36 @@ ROOT = (
     if FROZEN
     else Path(__file__).resolve().parent
 )
+if not FROZEN:
+    _SRC_DIR = str(ROOT / "src")
+    if _SRC_DIR not in sys.path:
+        sys.path.insert(0, _SRC_DIR)
 
-GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releases/latest"
+from core.release_bundle import (  # noqa: E402
+    GITHUB_LATEST_RELEASE_URL,
+    PENDING_UPDATE_NAME,
+    RELEASE_INDEX_NAME,
+    RELEASE_INDEX_SCHEMA,
+    RELEASE_MANIFEST_NAME,
+    SHA256_HEX_RE as _SHA256_HEX_RE,
+    UPDATE_ARCHIVE_NAME,
+    UPDATE_LIGHT_ARCHIVE_NAME,
+    UPDATE_LIGHT_SHA256_NAME,
+    UPDATE_SHA256_NAME,
+    extract_update_zip_safely,
+    hydrate_staged_bin,
+    is_allowed_release_url,
+    local_bin_matches_manifest,
+    parse_strict_semver as parse_semver,
+    sha256_bytes,
+    sha256_file,
+    validate_manifest_header,
+    verify_pending_update_meta,
+    verify_staged_manifest,
+    write_bytes_atomic,
+    write_json_atomic,
+)
+
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
 CN_PYPI_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -50,15 +79,6 @@ CN_PYTHON_INSTALL_MIRRORS = (
 )
 SLOW_PROBE_KBPS = 200.0
 
-RELEASE_INDEX_NAME = "release-files.json"
-RELEASE_INDEX_SCHEMA = "release_files_v1"
-RELEASE_MANIFEST_NAME = "release-manifest.json"
-RELEASE_MANIFEST_SCHEMA = "release_manifest_v2"
-UPDATE_ARCHIVE_NAME = "jav-sub-windows-x64.zip"
-UPDATE_SHA256_NAME = "jav-sub-windows-x64.zip.sha256"
-UPDATE_LIGHT_ARCHIVE_NAME = "jav-sub-update.zip"
-UPDATE_LIGHT_SHA256_NAME = "jav-sub-update.zip.sha256"
-PENDING_UPDATE_NAME = "pending-update.json"
 INSTALL_STAMP_FILE = ".jav-sub-env-stamp.json"
 RESTART_FOR_UPDATE_EXIT_CODE = 42
 
@@ -73,16 +93,10 @@ REQUIRED_IMPORTS = (
     "uvicorn",
     "webview",
 )
-FORBIDDEN_UPDATE_ROOTS = frozenset(
-    {".venv", ".python", "models", "config", "outputs", "cache", "logs", "tmp", ".git"}
-)
-ALLOWED_RELEASE_HOSTS = ("github.com", "githubusercontent.com", "githubassets.com")
 CLI_PASSTHROUGH_SUBCOMMANDS = frozenset({"run", "doctor", "config", "jobs", "models", "storage"})
 
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _UV_STABLE_WIN_WHEEL_RE = re.compile(r"^uv-(\d+)\.(\d+)\.(\d+)-.*win_amd64\.whl$", re.IGNORECASE)
 _VERSION_LINE_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.M)
-_SHA256_HEX_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
 _ALLOCATED_CONSOLE = False
 _DEVNULL_STREAM_IDS: set[int] = set()
 _CON_STREAMS: list[Any] = []
@@ -298,55 +312,11 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.23"
+    return "1.2.0"
 
 
 def _user_agent(base: Path = ROOT) -> str:
     return f"jav-sub/{read_local_version(base)}"
-
-
-def parse_semver(raw: str) -> tuple[int, int, int] | None:
-    m = _SEMVER_RE.match((raw or "").strip())
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(512 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def write_bytes_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_str)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == 7:
-                    raise
-                time.sleep(0.03 * (attempt + 1))
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def write_json_atomic(path: Path, payload: Any) -> None:
-    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    write_bytes_atomic(path, raw)
 
 
 # --- Config & Proxy (stdlib) -------------------------------------------------
@@ -432,44 +402,43 @@ class _Socks5HTTPConnection:
     """Minimal stdlib SOCKS5 tunnel helper for `urllib` HTTPS/HTTP downloads."""
 
     @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise OSError("SOCKS5 代理提前断开连接")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
     def connect_socks5(proxy_host: str, proxy_port: int, dst_host: str, dst_port: int, timeout: float = 20.0) -> socket.socket:
         sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
         try:
             sock.sendall(b"\x05\x01\x00")
-            greeting = sock.recv(2)
-            if len(greeting) < 2 or greeting[0] != 5 or greeting[1] != 0:
+            greeting = _Socks5HTTPConnection._recv_exact(sock, 2)
+            if greeting[0] != 5 or greeting[1] != 0:
                 raise OSError("SOCKS5 代理握手失败或需要鉴权")
             host_bytes = dst_host.encode("idna")
             req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + dst_port.to_bytes(2, "big")
             sock.sendall(req)
-            resp = sock.recv(4)
-            if len(resp) < 4 or resp[1] != 0:
-                raise OSError(f"SOCKS5 连接目标主机失败 (code={resp[1] if len(resp) > 1 else -1})")
+            resp = _Socks5HTTPConnection._recv_exact(sock, 4)
+            if resp[1] != 0:
+                raise OSError(f"SOCKS5 连接目标主机失败 (code={resp[1]})")
             atyp = resp[3]
             if atyp == 1:
-                sock.recv(4 + 2)
+                _Socks5HTTPConnection._recv_exact(sock, 4 + 2)
             elif atyp == 3:
-                alen = sock.recv(1)[0]
-                sock.recv(alen + 2)
+                alen = _Socks5HTTPConnection._recv_exact(sock, 1)[0]
+                _Socks5HTTPConnection._recv_exact(sock, alen + 2)
             elif atyp == 4:
-                sock.recv(16 + 2)
+                _Socks5HTTPConnection._recv_exact(sock, 16 + 2)
+            else:
+                raise OSError(f"SOCKS5 代理返回未知地址类型 (atyp={atyp})")
             return sock
         except BaseException:
             sock.close()
             raise
-
-
-def is_allowed_release_url(url: str) -> bool:
-    parts = urlsplit((url or "").strip())
-    host = (parts.hostname or "").lower()
-    if parts.scheme == "http" and host in ("127.0.0.1", "localhost"):
-        return True
-    if parts.scheme != "https" or not host:
-        return False
-    return any(
-        host == suffix or host.endswith(f".{suffix}")
-        for suffix in ALLOWED_RELEASE_HOSTS
-    )
 
 
 class _StrictReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -950,6 +919,55 @@ def sync_environment(
 # --- Release Index Sweep & Pending Update Overlay ----------------------------
 
 
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+def _win_pid_matches_slot(pid: int, recorded_created_at: float) -> bool:
+    """Return True if Windows process `pid` is still alive and matches `recorded_created_at`."""
+    if os.name != "nt":
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    ERROR_ACCESS_DENIED = 5
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        k32.GetProcessTimes.restype = ctypes.c_int
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            return err == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_uint32(0)
+            if k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) and exit_code.value != STILL_ACTIVE:
+                return False
+            if recorded_created_at > 0:
+                ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+                if k32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    ft_100ns = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+                    actual_unix = (ft_100ns - 116444736000000000) / 10_000_000.0
+                    if abs(actual_unix - float(recorded_created_at)) > 5.0:
+                        return False
+            return True
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return True
+
+
 def active_other_window_exists(base: Path = ROOT) -> bool:
     slots_dir = base / "tmp" / "launcher" / "slots"
     if not slots_dir.is_dir():
@@ -958,20 +976,21 @@ def active_other_window_exists(base: Path = ROOT) -> bool:
     for slot_file in slots_dir.glob("slot-*.json"):
         try:
             data = json.loads(slot_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
             pid = int(data.get("pid") or 0)
-        except (OSError, ValueError):
+            created_at = float(data.get("process_created_at") or 0.0)
+        except (OSError, ValueError, TypeError):
             continue
         if pid <= 0 or pid == my_pid:
             continue
         if os.name == "nt":
-            probe = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True,
-                text=True,
-                **_no_window_kwargs(),
-            )
-            if str(pid) in probe.stdout:
+            if _win_pid_matches_slot(pid, created_at):
                 return True
+            try:
+                slot_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return False
 
 
@@ -1045,53 +1064,19 @@ def sweep_upgrade_leftovers(base: Path = ROOT) -> None:
                 shutil.move(str(item), str(dest))
 
 
-def _verify_staged_against_manifest(staged_dir: Path, manifest_path: Path) -> list[str]:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
-        raise ValueError("升级清单 schema 不匹配")
-    index_path = staged_dir / RELEASE_INDEX_NAME
-    if not index_path.is_file():
-        raise ValueError("更新包缺少 release-files.json 文件索引")
-    index_data = json.loads(index_path.read_text(encoding="utf-8"))
-    if not isinstance(index_data, dict) or index_data.get("schema") != RELEASE_INDEX_SCHEMA:
-        raise ValueError("release-files.json schema 无效")
-    files = [str(f).replace("\\", "/").strip("/") for f in (index_data.get("files") or [])]
-    if not files:
-        raise ValueError("升级索引文件为空")
-
-    for rel in files:
-        top = rel.split("/", 1)[0].lower()
-        if top in FORBIDDEN_UPDATE_ROOTS or ".." in rel.split("/"):
-            raise ValueError(f"非法升级目标路径: {rel}")
-
-    dist_entries = [
-        e for e in (manifest.get("files") or [])
-        if isinstance(e, dict) and e.get("root") == "dist"
-    ]
-    if not dist_entries:
-        raise ValueError("升级清单缺少 dist 条目")
-    expected_paths: set[str] = set()
-    for entry in dist_entries:
-        rel = str(entry.get("path") or "").replace("\\", "/").strip("/")
-        expected = str(entry.get("sha256") or "").lower()
-        expected_paths.add(rel.lower())
-        fpath = staged_dir / Path(*rel.split("/"))
-        if not fpath.is_file() or sha256_file(fpath).lower() != expected:
-            raise ValueError(f"暂存更新文件哈希校验未通过: {rel}")
-    for path in staged_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(staged_dir).as_posix().lower()
-        if rel not in expected_paths:
-            raise ValueError(f"暂存更新包含未登记的额外文件: {rel}")
-    return files
-
-
 def apply_pending_update_if_present(base: Path = ROOT) -> str:
     """Return `'none'`, `'applied'`, or raise on transient lock/error."""
     updates_dir = base / "tmp" / "updates"
     pending_file = updates_dir / PENDING_UPDATE_NAME
-    if not pending_file.is_file():
+    try:
+        pending_st = pending_file.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "none"
+    except OSError as exc:
+        raise RuntimeError(
+            f"待应用的新版本文件暂时无法读取（可能被系统或安全软件占用），已保留更新包供下次启动重试：{exc}"
+        ) from exc
+    if not stat.S_ISREG(pending_st.st_mode):
         return "none"
     if (base / ".git").exists():
         shutil.rmtree(updates_dir, ignore_errors=True)
@@ -1101,21 +1086,15 @@ def apply_pending_update_if_present(base: Path = ROOT) -> str:
 
     try:
         meta = json.loads(pending_file.read_text(encoding="utf-8"))
-        staged_dir = (updates_dir / str(meta.get("staged_dir") or "staged")).resolve()
-        manifest_path = (updates_dir / str(meta.get("manifest_file") or RELEASE_MANIFEST_NAME)).resolve()
-        if not staged_dir.is_dir() or not manifest_path.is_file():
-            shutil.rmtree(updates_dir, ignore_errors=True)
-            return "none"
-        expected_man_sha = str(meta.get("manifest_sha256") or "").lower()
-        if expected_man_sha and sha256_file(manifest_path).lower() != expected_man_sha:
-            shutil.rmtree(updates_dir, ignore_errors=True)
-            return "none"
-        files = _verify_staged_against_manifest(staged_dir, manifest_path)
-    except ValueError:
+        staged_dir, _manifest_path, manifest_obj, files = verify_pending_update_meta(updates_dir, meta)
+    except (ValueError, TypeError, FileNotFoundError, NotADirectoryError):
         shutil.rmtree(updates_dir, ignore_errors=True)
         return "none"
+    except OSError as exc:
+        raise RuntimeError(
+            f"待应用的新版本文件暂时无法读取（可能被系统或安全软件占用），已保留更新包供下次启动重试：{exc}"
+        ) from exc
 
-    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
     expected_by_rel = {
         str(e.get("path") or "").replace("\\", "/").strip("/").lower(): str(e.get("sha256") or "").lower()
         for e in (manifest_obj.get("files") or [])
@@ -1159,94 +1138,6 @@ def apply_pending_update_if_present(base: Path = ROOT) -> str:
     shutil.rmtree(updates_dir, ignore_errors=True)
     sweep_upgrade_leftovers(base)
     return "applied"
-
-
-def _extract_zip_to_stage_cli(zip_path: Path, stage_dir: Path) -> None:
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    root_resolved = stage_dir.resolve()
-    seen_casefold: set[str] = set()
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if not infos:
-            raise ValueError("更新压缩包为空")
-        parts_all = [Path(i.filename.replace("\\", "/")).parts for i in infos]
-        strip_top = (
-            all(len(p) > 1 for p in parts_all)
-            and len({p[0].lower() for p in parts_all}) == 1
-            and parts_all[0][0].lower() == "jav-sub"
-        )
-        for info in infos:
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise ValueError(f"更新压缩包不允许包含符号链接: {info.filename}")
-            parts = Path(info.filename.replace("\\", "/")).parts
-            if strip_top:
-                parts = parts[1:]
-            rel_p = "/".join(parts).strip("/")
-            top = rel_p.split("/", 1)[0].lower() if rel_p else ""
-            if not rel_p or top in FORBIDDEN_UPDATE_ROOTS or ".." in parts:
-                raise ValueError(f"不安全的压缩包路径: {rel_p}")
-            key = rel_p.lower()
-            if key in seen_casefold:
-                raise ValueError(f"更新压缩包存在大小写冲突路径: {rel_p}")
-            seen_casefold.add(key)
-            dest = (root_resolved / Path(*parts)).resolve()
-            if not dest.is_relative_to(root_resolved):
-                raise ValueError(f"不安全的压缩包路径: {rel_p}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, dest.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=512 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
-
-
-def _local_bin_matches_manifest_cli(base: Path, manifest: dict[str, Any]) -> list[tuple[str, str]] | None:
-    dist_entries = [
-        e for e in (manifest.get("files") or [])
-        if isinstance(e, dict) and e.get("root") == "dist"
-    ]
-    bin_entries: list[tuple[str, str]] = []
-    for entry in dist_entries:
-        rel = str(entry.get("path") or "").replace("\\", "/").strip("/")
-        if not rel.lower().startswith("bin/"):
-            continue
-        if ".." in rel.split("/"):
-            return None
-        sha = str(entry.get("sha256") or "").strip().lower()
-        if len(sha) != 64:
-            return None
-        bin_entries.append((rel, sha))
-    if not bin_entries:
-        return None
-    root_resolved = base.resolve()
-    for rel, expected_sha in bin_entries:
-        candidate = base / Path(*rel.split("/"))
-        try:
-            if candidate.is_symlink() or not candidate.is_file():
-                return None
-            if not candidate.resolve().is_relative_to(root_resolved):
-                return None
-            if sha256_file(candidate).lower() != expected_sha:
-                return None
-        except OSError:
-            return None
-    return bin_entries
-
-
-def _hydrate_staged_bin_cli(base: Path, stage_dir: Path, bin_entries: list[tuple[str, str]]) -> None:
-    for rel, _sha in bin_entries:
-        src = base / Path(*rel.split("/"))
-        dest = stage_dir / Path(*rel.split("/"))
-        if dest.exists() or dest.is_symlink():
-            raise ValueError(f"轻量更新包意外包含 bin 文件: {rel}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.link(src, dest)
-        except OSError:
-            with src.open("rb") as fin, dest.open("wb") as fout:
-                shutil.copyfileobj(fin, fout, length=1024 * 1024)
-                fout.flush()
-                os.fsync(fout.fileno())
 
 
 def _resolve_asset_sha_cli(
@@ -1440,23 +1331,17 @@ def run_cli_online_update(
             require_allowed_release_host=True,
         )
         manifest = json.loads(man_bytes.decode("utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema") != RELEASE_MANIFEST_SCHEMA:
-            raise RuntimeError("升级清单 schema 不匹配")
-        git_meta = manifest.get("git")
-        if git_meta is not None and (not isinstance(git_meta, dict) or bool(git_meta.get("dirty"))):
-            raise RuntimeError("拒绝安装来自未提交脏工作区的发行包")
-        if not any(
-            isinstance(e, dict) and e.get("root") == "dist"
-            for e in (manifest.get("files") or [])
-        ):
-            raise RuntimeError("升级清单缺少 dist 条目")
+        try:
+            validate_manifest_header(manifest)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         write_bytes_atomic(man_path, man_bytes)
 
         files: list[str] | None = None
         bin_entries: list[tuple[str, str]] | None = None
         if light_url:
             print("正在校验本地 FFmpeg 组件...", flush=True)
-            bin_entries = _local_bin_matches_manifest_cli(base, manifest)
+            bin_entries = local_bin_matches_manifest(base, manifest)
 
         if light_url and bin_entries:
             light_expected_sha = _resolve_asset_sha_cli(
@@ -1490,10 +1375,10 @@ def run_cli_online_update(
                         tempfile.mkdtemp(prefix="staged-light-", dir=str(updates_dir))
                     )
                     try:
-                        _extract_zip_to_stage_cli(light_zip_path, light_stage_dir)
+                        extract_update_zip_safely(light_zip_path, light_stage_dir)
                         light_zip_path.unlink(missing_ok=True)
-                        _hydrate_staged_bin_cli(base, light_stage_dir, bin_entries)
-                        files = _verify_staged_against_manifest(light_stage_dir, man_path)
+                        hydrate_staged_bin(base, light_stage_dir, bin_entries)
+                        files = verify_staged_manifest(light_stage_dir, manifest)
                         active_stage_dir = light_stage_dir
                     except (ValueError, zipfile.BadZipFile) as exc:
                         light_zip_path.unlink(missing_ok=True)
@@ -1526,9 +1411,9 @@ def run_cli_online_update(
             full_stage_dir = Path(
                 tempfile.mkdtemp(prefix="staged-full-", dir=str(updates_dir))
             )
-            _extract_zip_to_stage_cli(zip_path, full_stage_dir)
+            extract_update_zip_safely(zip_path, full_stage_dir)
             zip_path.unlink(missing_ok=True)
-            files = _verify_staged_against_manifest(full_stage_dir, man_path)
+            files = verify_staged_manifest(full_stage_dir, manifest)
             active_stage_dir = full_stage_dir
 
         write_json_atomic(
@@ -1575,6 +1460,9 @@ def relaunch_clean_executable(base: Path, raw_args: list[str]) -> int:
         if not k.startswith(("_MEI", "_PYI"))
     }
     target = [str(base / "jav-sub.exe"), *raw_args] if FROZEN else [sys.executable, str(base / "bootstrap.py"), *raw_args]
+    if FROZEN and "--no-window" not in raw_args and "--keep-console" not in raw_args:
+        subprocess.Popen(target, cwd=str(base), env=clean_env, close_fds=True, **_no_window_kwargs())
+        return 0
     return subprocess.call(target, cwd=str(base), env=clean_env)
 
 

@@ -1091,7 +1091,8 @@ def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
     import httpx
 
     from core import updater as upd_mod
-    from core.hub import PINNED_LLAMACPP_ABI_TAG, PINNED_LLAMACPP_VERSION, format_network_error
+    from core.hub import format_network_error
+    from core.llama_runtime import PINNED_LLAMACPP_ABI_TAG, PINNED_LLAMACPP_VERSION
 
     assert (PINNED_LLAMACPP_VERSION, PINNED_LLAMACPP_ABI_TAG) == ("v1.1.1", "b12977")
 
@@ -1206,7 +1207,7 @@ def test_updater_rate_limit_redirect_fallback_and_friendly_errors(
 
 
 def test_vulkan_luid_filter_drops_idd_virtual_display_clones() -> None:
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
 
     # 1. Single Intel Arc A770 + Windows IDD virtual display clone (same name/VRAM, different LUID)
     #    must collapse to the 1 real physical GPU matching Vulkan's deviceLUID.
@@ -1452,7 +1453,8 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from core import gpu as gpu_mod
-    from core.errors import classify_job_error
+    from core.errors import GpuVramBelowMinimumError, classify_job_error
+    from core.gpu import discovery as gpu_disc
     from core.settings import SettingsManager
 
     gib = 1024 * 1024 * 1024
@@ -1517,11 +1519,11 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
         },
     ]
 
-    normalized = gpu_mod._normalize_dxgi_adapters(raw_dxgi)
+    normalized = gpu_disc._normalize_dxgi_adapters(raw_dxgi)
     assert len(normalized) == 4
     assert all(a["name"] != "Microsoft Basic Render Driver" for a in normalized)
 
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: normalized)
     vk_devs = gpu_mod.probe_vulkan_gpus(include_non_amd=False)
     amd_devs = [d for d in vk_devs if d.vendor == "amd"]
     assert len(vk_devs) == 3
@@ -1541,7 +1543,7 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     nv_card = gpu_mod.GpuDeviceInfo(
         index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7000, used_mb=1188, compute_cap="8.9"
     )
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [nv_card])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [nv_card])
     assert gpu_mod.probe_gpus(snap_auto)[0].backend == "cuda"
     assert gpu_mod.allow_all_vulkan_discrete_devices(snap_auto) is False
 
@@ -1572,26 +1574,31 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     assert gpu_mod.supports_cuda13(gtx_1080_empty) is False
     assert gpu_mod.supports_cuda13(gtx_1660_empty) is True
 
-    # Default 7168 MiB floor (8 GB tier): rejects <= 6 GB GPUs while admitting 7949-8192 MiB 8 GB GPUs.
-    assert gpu_mod.DEFAULT_MIN_PHYSICAL_VRAM_MB == 7168
-    assert snap_auto.get("GPU_MIN_PHYSICAL_VRAM_MB") == 7168
+    # Default 5120 MiB floor (Issue #53): admits 6 GB discrete GPUs while rejecting <= 4 GB GPUs
+    # with non-isolatable `GpuVramBelowMinimumError`.
+    assert gpu_mod.DEFAULT_MIN_PHYSICAL_VRAM_MB == 5120
+    assert gpu_mod.RECOMMENDED_LOCAL_LLM_VRAM_MB == 7168
+    assert snap_auto.get("GPU_MIN_PHYSICAL_VRAM_MB") == 5120
     gpu_6g = gpu_mod.GpuDeviceInfo(index=0, name="RTX 2060", total_mb=6144, free_mb=5500, used_mb=644, compute_cap="7.5")
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gpu_6g])
-    with pytest.raises(FatalCudaError, match="低于最低要求 7168 MB"):
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gpu_6g])
+    assert gpu_mod.require_cuda_gpu(snapshot=snap_auto).name == "RTX 2060"
+    gpu_4g = gpu_mod.GpuDeviceInfo(index=0, name="GTX 1650", total_mb=4096, free_mb=3500, used_mb=596, compute_cap="7.5")
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gpu_4g])
+    with pytest.raises(GpuVramBelowMinimumError, match="低于当前最低显存要求 5120 MB"):
         gpu_mod.require_cuda_gpu(snapshot=snap_auto)
     rx_7600_8g = gpu_mod.GpuDeviceInfo(
         index=0, name="AMD Radeon RX 7600", total_mb=7949, free_mb=6800, used_mb=1149, backend="vulkan", vendor="amd"
     )
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [])
     monkeypatch.setattr(
-        gpu_mod,
+        gpu_disc,
         "_enum_dxgi_hardware_adapters",
         lambda: [{"name": rx_7600_8g.name, "vendor_id": 0x1002, "vendor": "amd", "total_mb": 7949, "free_mb": 6800, "used_mb": 1149}],
     )
     assert gpu_mod.require_cuda_gpu(snapshot=snap_auto).name == "AMD Radeon RX 7600"
 
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_1080])
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gtx_1080])
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: [])
     auto_legacy_nv = gpu_mod.probe_gpus(snap_auto)
     assert len(auto_legacy_nv) == 1
     assert auto_legacy_nv[0].name == "NVIDIA GeForce GTX 1080 Ti"
@@ -1600,10 +1607,10 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
     with pytest.raises(FatalCudaError, match="不支持 CUDA 13"):
         gpu_mod.require_cuda_gpu(snapshot=snap_auto.with_overrides(GPU_BACKEND="cuda"))
 
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: normalized)
 
     # Without NVIDIA GPUs, auto falls back to AMD & Intel discrete Vulkan (AMD dGPU > Intel dGPU > AMD iGPU; 128 MB Intel iGPU excluded).
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [])
     auto_vk = gpu_mod.probe_gpus(snap_auto)
     assert [d.name for d in auto_vk] == [
         "AMD Radeon RX 7800 XT",
@@ -1614,7 +1621,7 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
 
     # Intel Arc-only system (plus Intel UHD 128 MB iGPU) automatically discovers Intel Arc A770 on Vulkan.
     intel_only_dxgi = [a for a in normalized if a["vendor"] == "intel"]
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: intel_only_dxgi)
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: intel_only_dxgi)
     auto_intel = gpu_mod.probe_gpus(snap_auto)
     assert [d.name for d in auto_intel] == ["Intel(R) Arc(TM) A770 Graphics"]
     assert auto_intel[0].backend == "vulkan" and auto_intel[0].vendor == "intel"
@@ -1628,7 +1635,7 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
         "free_mb": 1900,
         "used_mb": 148,
     }
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, intel_only_dxgi[0]])
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, intel_only_dxgi[0]])
     assert gpu_mod.probe_gpus(snap_auto)[0].name == "Intel(R) Arc(TM) A770 Graphics"
 
     gtx_dxgi = {
@@ -1639,16 +1646,16 @@ def test_amd_vulkan_gpu_discovery_dxgi_normalization_and_error_classification(
         "free_mb": 10200,
         "used_mb": 1064,
     }
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [gtx_1080])
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, gtx_dxgi])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [gtx_1080])
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: [amd_uma_2g, gtx_dxgi])
     assert gpu_mod.probe_gpus(snap_auto)[0].name == "NVIDIA GeForce GTX 1080 Ti"
-    monkeypatch.setattr(gpu_mod, "probe_nvidia_gpus", lambda: [])
+    monkeypatch.setattr(gpu_disc, "probe_nvidia_gpus", lambda: [])
 
     # Intel iGPU-only system (128 MB) returns no eligible GPUs in auto mode.
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: [intel_only_dxgi[1]])
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: [intel_only_dxgi[1]])
     assert gpu_mod.probe_gpus(snap_auto) == []
 
-    monkeypatch.setattr(gpu_mod, "_enum_dxgi_hardware_adapters", lambda: normalized)
+    monkeypatch.setattr(gpu_disc, "_enum_dxgi_hardware_adapters", lambda: normalized)
 
     # Forced cuda fails when no NVIDIA GPU is present even if AMD/Intel exists.
     snap_cuda = snap_auto.with_overrides(GPU_BACKEND="cuda")
@@ -1685,7 +1692,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
 
     import httpx
 
-    from core import hub as hub_mod
+    from core import llama_runtime as rt_mod
     from core.gpu import GpuDeviceInfo
     from core.settings import SettingsManager
 
@@ -1702,23 +1709,23 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     for dll in ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll", "cublas64_13.dll"):
         (rt_dir / dll).write_bytes(b"dll")
     (rt_dir / "install-meta.json").write_text(
-        json.dumps({"version": hub_mod.PINNED_LLAMACPP_VERSION, "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG, "cudart_installed": True}),
+        json.dumps({"version": rt_mod.PINNED_LLAMACPP_VERSION, "tag": rt_mod.PINNED_LLAMACPP_ABI_TAG, "cudart_installed": True}),
         encoding="utf-8",
     )
-    assert hub_mod._runtime_missing_reason(rt_dir, backend="cuda", require_ggml_dlls=True) is None
+    assert rt_mod._runtime_missing_reason(rt_dir, backend="cuda", require_ggml_dlls=True) is None
     if os.name == "nt":
-        assert hub_mod._runtime_missing_reason(rt_dir, backend="vulkan", require_ggml_dlls=True) == "backend_mismatch"
+        assert rt_mod._runtime_missing_reason(rt_dir, backend="vulkan", require_ggml_dlls=True) == "backend_mismatch"
 
     # 2. Strict discrete GPU filtering (single source of truth in core.gpu):
     #    IGPU with 32 GiB shared RAM must NOT beat discrete GPUs; AMD & Intel discrete GPUs are accepted
     #    in auto mode (AMD ranked first), while other discrete GPUs (e.g. legacy NVIDIA) require allow_non_amd_vulkan=True.
     from core import gpu as gpu_mod
 
-    assert hub_mod.select_ggml_discrete_devices is gpu_mod.select_ggml_discrete_devices
-    assert hub_mod.runtime_spec_for_backend("cuda").display_name == "CUDA"
-    assert hub_mod.runtime_spec_for_backend("cuda").server_args == ()
-    assert hub_mod.runtime_spec_for_backend("vulkan").display_name == "Vulkan"
-    assert hub_mod.runtime_spec_for_backend("vulkan").server_args == ("-fa", "on", "-sm", "none")
+    assert rt_mod.select_ggml_discrete_devices is gpu_mod.select_ggml_discrete_devices
+    assert rt_mod.runtime_spec_for_backend("cuda").display_name == "CUDA"
+    assert rt_mod.runtime_spec_for_backend("cuda").server_args == ()
+    assert rt_mod.runtime_spec_for_backend("vulkan").display_name == "Vulkan"
+    assert rt_mod.runtime_spec_for_backend("vulkan").server_args == ("-fa", "on", "-sm", "none")
 
     raw_ggml_devs = [
         {"name": "Vulkan0", "description": "AMD Radeon(TM) Graphics", "type": 3, "total_mb": 32768, "free_mb": 28000},
@@ -1829,38 +1836,38 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     assert seen_trial_flags == [False, True]
 
     intel_only = [raw_ggml_devs[2]]
-    sel_intel_auto, primary_intel_auto = hub_mod.select_ggml_discrete_devices(
+    sel_intel_auto, primary_intel_auto = rt_mod.select_ggml_discrete_devices(
         intel_only, backend="vulkan", allow_non_amd_vulkan=False
     )
     assert [d["name"] for d in sel_intel_auto] == ["Vulkan2"] and primary_intel_auto == "Vulkan2"
 
     nv_vk_only = [raw_ggml_devs[3]]
-    assert hub_mod.select_ggml_discrete_devices(nv_vk_only, backend="vulkan", allow_non_amd_vulkan=False) == ([], "")
-    sel_forced, primary_forced = hub_mod.select_ggml_discrete_devices(
+    assert rt_mod.select_ggml_discrete_devices(nv_vk_only, backend="vulkan", allow_non_amd_vulkan=False) == ([], "")
+    sel_forced, primary_forced = rt_mod.select_ggml_discrete_devices(
         nv_vk_only, backend="vulkan", allow_non_amd_vulkan=True
     )
     assert [d["name"] for d in sel_forced] == ["Vulkan3"] and primary_forced == "Vulkan3"
 
     # IGPU-only system yields zero discrete GPUs (both AMD and Intel iGPUs).
-    assert hub_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
+    assert rt_mod.select_ggml_discrete_devices([raw_ggml_devs[0]], backend="vulkan", allow_non_amd_vulkan=True) == ([], "")
 
     # Non-zero exit code from subprocess ggml probe must fail loudly even with stdout.
     import subprocess as sp_mod
 
-    orig_run = hub_mod.subprocess.run
+    orig_run = rt_mod.subprocess.run
     monkeypatch.setattr(
-        hub_mod.subprocess,
+        rt_mod.subprocess,
         "run",
         lambda cmd, **_kw: sp_mod.CompletedProcess(
             cmd,
             1,
-            stdout=f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n',
+            stdout=f'{rt_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": []}}\n',
             stderr="crash",
         ),
     )
     with pytest.raises(FatalCudaError, match="异常退出"):
-        hub_mod.probe_ggml_discrete_gpus(rt_dir, backend="vulkan")
-    monkeypatch.setattr(hub_mod.subprocess, "run", orig_run)
+        rt_mod.probe_ggml_discrete_gpus(rt_dir, backend="vulkan")
+    monkeypatch.setattr(rt_mod.subprocess, "run", orig_run)
 
     # 3. Full mocked Vulkan install downloads only the single Vulkan zip (no cudart), probes discrete GPUs,
     #    and writes backend metadata without persisting stale `primary_device`.
@@ -1872,9 +1879,9 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
     vk_zip_bytes = buf.getvalue()
     vk_zip_sha = hashlib.sha256(vk_zip_bytes).hexdigest()
 
-    fake_vk_spec = hub_mod.PinnedRuntimeSpec(
-        version=hub_mod.PINNED_LLAMACPP_VERSION,
-        tag=hub_mod.PINNED_LLAMACPP_ABI_TAG,
+    fake_vk_spec = rt_mod.PinnedRuntimeSpec(
+        version=rt_mod.PINNED_LLAMACPP_VERSION,
+        tag=rt_mod.PINNED_LLAMACPP_ABI_TAG,
         archive_name="llama-b12977-bin-win-vulkan-x64.zip",
         archive_url="https://mock.local/llama-b12977-bin-win-vulkan-x64.zip",
         archive_sha256=vk_zip_sha,
@@ -1885,7 +1892,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         display_name="Vulkan",
         size_hint="~37 MB",
     )
-    monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
+    monkeypatch.setattr(rt_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
 
     amd_gpu = GpuDeviceInfo(
         index=0,
@@ -1896,7 +1903,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _snap=None: [amd_gpu])
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _snap=None: [amd_gpu])
 
     downloaded_urls: list[str] = []
 
@@ -1907,18 +1914,18 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         return httpx.Response(404)
 
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "build_sync_http_client",
         lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_mock_handler)),
     )
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "probe_ggml_discrete_gpus",
         lambda _rt_dir, **_kw: (sel_auto, primary_auto),
     )
 
     snap = settings.current()
-    installed_dir = hub_mod.ensure_llama_runtime(ws, snap, require_ggml_dlls=True)
+    installed_dir = rt_mod.ensure_llama_runtime(ws, snap, require_ggml_dlls=True)
     assert installed_dir == rt_dir
     assert downloaded_urls == [fake_vk_spec.archive_url]
     meta = json.loads((rt_dir / "install-meta.json").read_text(encoding="utf-8"))
@@ -1929,7 +1936,7 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         "Vulkan2: Intel(R) Arc(TM) A770 (16384 MiB, 15000 MiB free)",
     ]
     assert meta["cudart_installed"] is False
-    assert hub_mod.check_llama_runtime_ready(ws, snap) == (True, None)
+    assert rt_mod.check_llama_runtime_ready(ws, snap) == (True, None)
 
 
 def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg_wait(
@@ -2189,10 +2196,12 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
             return httpx.Response(503)
         return httpx.Response(200, content=payload, headers={"Content-Length": str(len(payload))})
 
+    from core import llama_runtime as rt_mod
+
     monkeypatch.setattr(hub_mod.time, "sleep", lambda _s: None)
     retry_logs: list[str] = []
     with httpx.Client(transport=httpx.MockTransport(_retry_handler)) as client:
-        hub_mod._download_verified_zip(
+        rt_mod._download_verified_zip(
             client,
             "https://mock.local/runtime.zip",
             tmp_path / "rt.zip",
@@ -2209,7 +2218,7 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
         transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b"corrupt"))
     ) as client:
         with pytest.raises(AppError) as exc_info:
-            hub_mod._download_verified_zip(
+            rt_mod._download_verified_zip(
                 client,
                 "https://mock.local/bad.zip",
                 tmp_path / "bad.zip",
@@ -2231,7 +2240,7 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
 
     with httpx.Client(transport=httpx.MockTransport(_never_called)) as client:
         with pytest.raises(JobCancelledError):
-            hub_mod._download_verified_zip(
+            rt_mod._download_verified_zip(
                 client,
                 "https://mock.local/cancel.zip",
                 tmp_path / "cancel.zip",
@@ -2280,11 +2289,11 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
     bg_seen = threading.Event()
     rt_dir = ws.runtime_llama_dir
     rt_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(hub_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
-    monkeypatch.setattr(hub_mod, "select_runtime_spec", lambda *_a, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, []))
+    monkeypatch.setattr(rt_mod, "_runtime_missing_reason", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rt_mod, "select_runtime_spec", lambda *_a, **_kw: (rt_mod.PINNED_VULKAN_RUNTIME, []))
 
-    with hub_mod._RUNTIME_LOCK:
-        hub_mod._RUNTIME_INSTALLING = True
+    with rt_mod._RUNTIME_LOCK:
+        rt_mod._RUNTIME_INSTALLING = True
 
     def _on_bg_status(msg: str) -> None:
         bg_logs.append(msg)
@@ -2292,19 +2301,19 @@ def test_download_progress_logger_xet_dual_progress_throttle_retry_cancel_and_bg
 
     def _release_once_waiting() -> None:
         bg_seen.wait(timeout=2.0)
-        with hub_mod._RUNTIME_LOCK:
-            hub_mod._RUNTIME_INSTALLING = False
-            hub_mod._RUNTIME_LOCK.notify_all()
+        with rt_mod._RUNTIME_LOCK:
+            rt_mod._RUNTIME_INSTALLING = False
+            rt_mod._RUNTIME_LOCK.notify_all()
 
     t_rel = threading.Thread(target=_release_once_waiting, daemon=True)
     t_rel.start()
     try:
-        got_dir = hub_mod.ensure_llama_runtime(ws, snap, on_status=_on_bg_status)
+        got_dir = rt_mod.ensure_llama_runtime(ws, snap, on_status=_on_bg_status)
         assert got_dir == rt_dir
     finally:
-        with hub_mod._RUNTIME_LOCK:
-            hub_mod._RUNTIME_INSTALLING = False
-            hub_mod._RUNTIME_LOCK.notify_all()
+        with rt_mod._RUNTIME_LOCK:
+            rt_mod._RUNTIME_INSTALLING = False
+            rt_mod._RUNTIME_LOCK.notify_all()
         t_rel.join(timeout=2.0)
     assert bg_logs == ["本地 Vulkan 推理运行库正在后台下载，等待准备完成..."]
 
@@ -3330,9 +3339,11 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
     assert "--require-hashes" in pip_cmd_official and "--default-index" not in pip_cmd_official
 
     # 5. Offline hint appears on llama.cpp runtime download failure.
+    from core import llama_runtime as rt_mod
+
     with pytest.raises(AppError) as rt_err:
         with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(503))) as client:
-            hub_mod._download_verified_zip(
+            rt_mod._download_verified_zip(
                 client,
                 "https://mock.local/llama.zip",
                 tmp_path / "llama.zip",
@@ -3349,9 +3360,9 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
     ws_lock_err.ensure_runtime_dirs()
     snap_lock_err = SettingsManager(ws_lock_err).current()
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "select_runtime_spec",
-        lambda *_a, **_kw: (hub_mod.PINNED_VULKAN_RUNTIME, [object()]),
+        lambda *_a, **_kw: (rt_mod.PINNED_VULKAN_RUNTIME, [object()]),
     )
     monkeypatch.setattr(
         filelock,
@@ -3359,8 +3370,8 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
         lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("simulated lock init denied")),
     )
     with pytest.raises(PermissionError, match="simulated lock init denied"):
-        hub_mod.ensure_llama_runtime(ws_lock_err, snap_lock_err)
-    assert hub_mod._RUNTIME_INSTALLING is False
+        rt_mod.ensure_llama_runtime(ws_lock_err, snap_lock_err)
+    assert rt_mod._RUNTIME_INSTALLING is False
 
 
 def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
@@ -3368,7 +3379,7 @@ def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
 ) -> None:
     import subprocess
 
-    import cli as cli_mod
+    from app.jobs import expand_run_inputs
     import core.media as media_mod
     from core.errors import AppError
     from core.mux import validate_mux_inputs
@@ -3386,7 +3397,7 @@ def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
     for ext in sorted(expected_audio):
         (audio_dir / f"sample-a{ext}").write_bytes(b"audio")
     (audio_dir / "sample-a.srt").write_text("1\n00:00:00,500 --> 00:00:01,500\nテスト\n", encoding="utf-8")
-    expanded = cli_mod._expand_run_inputs([str(audio_dir)], recursive=True)
+    expanded = expand_run_inputs([str(audio_dir)], recursive=True)
     assert {p.suffix.lower() for p in expanded} == expected_audio
 
     # Same-directory same-stem audio is shadowed by video during folder auto-scan,
@@ -3399,9 +3410,9 @@ def test_direct_audio_input_extensions_probe_fallback_mux_guard_and_ffmpeg(
     mix_mp3.write_bytes(b"a")
     mix_mp4.write_bytes(b"v")
     mix_only_mp3.write_bytes(b"b")
-    expanded_mix = cli_mod._expand_run_inputs([str(mix_dir)], recursive=True)
+    expanded_mix = expand_run_inputs([str(mix_dir)], recursive=True)
     assert [p.name for p in expanded_mix] == ["sample-a.mp4", "sample-b.mp3"]
-    explicit_mix = cli_mod._expand_run_inputs([str(mix_mp3), str(mix_mp4)], recursive=False)
+    explicit_mix = expand_run_inputs([str(mix_mp3), str(mix_mp4)], recursive=False)
     assert [p.name for p in explicit_mix] == ["sample-a.mp3", "sample-a.mp4"]
 
     # Model updater displays unified `推荐版本` without doc-commit hash divergence when weights match bundled SHA-256.
@@ -3699,9 +3710,11 @@ def test_audit_p0_p1_error_redaction_hf_endpoint_and_trial_load_subprocess(
         env=probe_env,
     )
     assert "ImportError" not in real_probe.stderr
-    prefix_lines = [ln for ln in real_probe.stdout.splitlines() if ln.startswith(hub_mod.GGML_PROBE_JSON_PREFIX)]
+    from core import llama_runtime as rt_mod
+
+    prefix_lines = [ln for ln in real_probe.stdout.splitlines() if ln.startswith(rt_mod.GGML_PROBE_JSON_PREFIX)]
     assert len(prefix_lines) == 1
-    parsed_probe = json.loads(prefix_lines[0][len(hub_mod.GGML_PROBE_JSON_PREFIX):])
+    parsed_probe = json.loads(prefix_lines[0][len(rt_mod.GGML_PROBE_JSON_PREFIX):])
     assert parsed_probe["ok"] is False and "error" in parsed_probe
 
     # 5. `trial_load_asr_model_subprocess` forwards `--gpu-index`, `--backend`, and `CUDA_DEVICE_ORDER`.
@@ -3743,9 +3756,11 @@ def test_audit_p0_p1_error_redaction_hf_endpoint_and_trial_load_subprocess(
     monkeypatch.setattr(
         mu_mod,
         "select_runtime_spec",
-        lambda *_a, **_kw: (hub_mod.PINNED_CUDA13_RUNTIME, [rtx_idx1]),
+        lambda *_a, **_kw: (rt_mod.PINNED_CUDA13_RUNTIME, [rtx_idx1]),
     )
-    assert mu_mod._resolve_trial_load_target(ws_trial, snap_trial) == (1, "cuda", False)
+    trial_target = mu_mod._resolve_trial_load_target(ws_trial, snap_trial)
+    assert trial_target[:3] == (1, "cuda", False)
+    assert trial_target[3] is not None and trial_target[3].device_index == 1
 
     monkeypatch.setattr(
         mu_mod.subprocess,
@@ -3780,7 +3795,7 @@ def test_windows_system32_fallbacks_when_path_missing_and_na_memory_tolerance(
     import os
     import subprocess as sp_mod
 
-    from core import gpu as gpu_mod
+    from core.gpu import discovery as gpu_mod
     from core import paths as paths_mod
     from web import security as sec_mod
 
@@ -3838,7 +3853,7 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
 
     import httpx
 
-    from core import hub as hub_mod
+    from core import llama_runtime as rt_mod
     from core.events import EventBus
     from core.gpu import GpuDeviceInfo
     from core.settings import SettingsManager
@@ -3856,9 +3871,9 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
     vk_zip_bytes = buf.getvalue()
     vk_zip_sha = hashlib.sha256(vk_zip_bytes).hexdigest()
 
-    fake_vk_spec = hub_mod.PinnedRuntimeSpec(
-        version=hub_mod.PINNED_LLAMACPP_VERSION,
-        tag=hub_mod.PINNED_LLAMACPP_ABI_TAG,
+    fake_vk_spec = rt_mod.PinnedRuntimeSpec(
+        version=rt_mod.PINNED_LLAMACPP_VERSION,
+        tag=rt_mod.PINNED_LLAMACPP_ABI_TAG,
         archive_name="llama-b12977-bin-win-vulkan-x64.zip",
         archive_url="https://mock.local/llama-b12977-bin-win-vulkan-x64.zip",
         archive_sha256=vk_zip_sha,
@@ -3878,8 +3893,8 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(hub_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_gpu])
+    monkeypatch.setattr(rt_mod, "PINNED_VULKAN_RUNTIME", fake_vk_spec)
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _s=None: [amd_gpu])
 
     downloads: list[str] = []
 
@@ -3888,7 +3903,7 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
         return httpx.Response(200, content=vk_zip_bytes, headers={"Content-Length": str(len(vk_zip_bytes))})
 
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "build_sync_http_client",
         lambda *_a, **_kw: httpx.Client(transport=httpx.MockTransport(_mock_handler)),
     )
@@ -3901,23 +3916,23 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
         return sp_mod.CompletedProcess(
             cmd,
             0,
-            stdout=f'{hub_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": [{{"name": "Vulkan0", "description": "AMD Radeon RX 7800 XT", "type": 1, "backend": "vulkan", "total_mb": 16368, "free_mb": 14800}}]}}\n',
+            stdout=f'{rt_mod.GGML_PROBE_JSON_PREFIX}{{"ok": true, "devices": [{{"name": "Vulkan0", "description": "AMD Radeon RX 7800 XT", "type": 1, "backend": "vulkan", "total_mb": 16368, "free_mb": 14800}}]}}\n',
             stderr="",
         )
 
     orig_sp_run = sp_mod.run
-    monkeypatch.setattr(hub_mod.subprocess, "run", _capture_timeout)
-    devs, _ = hub_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
+    monkeypatch.setattr(rt_mod.subprocess, "run", _capture_timeout)
+    devs, _ = rt_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
     assert len(devs) == 1 and seen_timeouts == [45.0]
 
     # TimeoutExpired produces a clean localized timeout message without leaking raw command argv.
     def _raise_timeout(cmd: list[str], **_kw: Any) -> sp_mod.CompletedProcess[str]:
         raise sp_mod.TimeoutExpired(cmd=cmd, timeout=45)
 
-    monkeypatch.setattr(hub_mod.subprocess, "run", _raise_timeout)
+    monkeypatch.setattr(rt_mod.subprocess, "run", _raise_timeout)
     with pytest.raises(FatalCudaError) as timeout_exc:
-        hub_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
-    monkeypatch.setattr(hub_mod.subprocess, "run", orig_sp_run)
+        rt_mod.probe_ggml_discrete_gpus(tmp_path, backend="vulkan")
+    monkeypatch.setattr(rt_mod.subprocess, "run", orig_sp_run)
     assert "自检超时" in timeout_exc.value.user_message
     assert "asr.worker" not in timeout_exc.value.user_message
 
@@ -3934,12 +3949,12 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
             "Vulkan0",
         )
 
-    monkeypatch.setattr(hub_mod, "probe_ggml_discrete_gpus", _flaky_probe)
+    monkeypatch.setattr(rt_mod, "probe_ggml_discrete_gpus", _flaky_probe)
     bus = EventBus()
-    hub_mod._PREFETCH_THREAD = None
-    hub_mod.start_llama_runtime_prefetch(ws, snap, bus)
-    assert hub_mod._PREFETCH_THREAD is not None
-    hub_mod._PREFETCH_THREAD.join(timeout=10.0)
+    rt_mod._PREFETCH_THREAD = None
+    rt_mod.start_llama_runtime_prefetch(ws, snap, bus)
+    assert rt_mod._PREFETCH_THREAD is not None
+    rt_mod._PREFETCH_THREAD.join(timeout=10.0)
 
     warn_logs = [item for item in bus.recent_logs() if item.get("level") == "warn"]
     assert len(warn_logs) == 1
@@ -3959,7 +3974,7 @@ def test_runtime_prefetch_emits_warn_on_failure_and_preserves_zip_until_probe_su
 
     monkeypatch.setattr(Path, "unlink", _fail_zip_unlink)
     probed_out: list[dict[str, Any]] = []
-    rt_dir = hub_mod.ensure_llama_runtime(ws, snap, probe_devices_out=probed_out)
+    rt_dir = rt_mod.ensure_llama_runtime(ws, snap, probe_devices_out=probed_out)
     monkeypatch.setattr(Path, "unlink", orig_unlink)
     assert rt_dir == ws.runtime_llama_dir
     assert len(downloads) == 1

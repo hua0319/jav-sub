@@ -3,7 +3,6 @@
 
 from pathlib import Path
 
-block_cipher = None
 ROOT = Path(SPECPATH).resolve().parent
 
 
@@ -40,7 +39,7 @@ excludes = [
 
 a = Analysis(
     [str(ROOT / "bootstrap.py")],
-    pathex=[str(ROOT)],
+    pathex=[str(ROOT), str(ROOT / "src")],
     binaries=[],
     datas=[],
     hiddenimports=[],
@@ -50,11 +49,10 @@ a = Analysis(
     excludes=excludes,
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure, a.zipped_data)
 
 exe = EXE(
     pyz,

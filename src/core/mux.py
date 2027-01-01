@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import subprocess
 import threading
@@ -23,8 +22,8 @@ from typing import Callable
 
 from filelock import FileLock, Timeout
 
+from core.archive import load_verified_bilingual_archive, render_srt_from_archive
 from core.errors import AppError, JobCancelledError
-from core.gpu import terminate_process_tree
 from core.media import (
     AUDIO_EXTENSIONS,
     SUBTITLE_EXTENSIONS,
@@ -36,10 +35,10 @@ from core.paths import (
     WorkspacePaths,
     clear_windows_hidden_attr,
     default_paths,
-    no_window_kwargs as _no_window_kwargs,
+    move_exclusive_no_overwrite as _move_no_overwrite,
     replace_atomically,
 )
-from pipeline.publisher import render_srt_from_generation
+from subtitles.options import SubtitleOptions
 
 logger = logging.getLogger(__name__)
 
@@ -73,31 +72,45 @@ _SOURCE_LANG_METADATA: dict[str, tuple[str, str]] = {
     "jp": ("jpn", "日本語"),
     "jpn": ("jpn", "日本語"),
     "japanese": ("jpn", "日本語"),
+    "日语": ("jpn", "日本語"),
+    "日文": ("jpn", "日本語"),
+    "日語": ("jpn", "日本語"),
+    "日本語": ("jpn", "日本語"),
     "en": ("eng", "English"),
     "eng": ("eng", "English"),
     "english": ("eng", "English"),
+    "英语": ("eng", "English"),
+    "英文": ("eng", "English"),
     "ru": ("rus", "Русский"),
     "rus": ("rus", "Русский"),
     "russian": ("rus", "Русский"),
+    "俄语": ("rus", "Русский"),
     "ko": ("kor", "한국어"),
     "kor": ("kor", "한국어"),
     "korean": ("kor", "한국어"),
+    "韩语": ("kor", "한국어"),
+    "韩文": ("kor", "한국어"),
     "zh": ("chi", "中文"),
     "zho": ("chi", "中文"),
     "chi": ("chi", "中文"),
     "cmn": ("chi", "中文"),
     "chinese": ("chi", "中文"),
+    "中文": ("chi", "中文"),
+    "汉语": ("chi", "中文"),
     "fr": ("fre", "Français"),
     "fra": ("fre", "Français"),
     "fre": ("fre", "Français"),
     "french": ("fre", "Français"),
+    "法语": ("fre", "Français"),
     "de": ("ger", "Deutsch"),
     "deu": ("ger", "Deutsch"),
     "ger": ("ger", "Deutsch"),
     "german": ("ger", "Deutsch"),
+    "德语": ("ger", "Deutsch"),
     "es": ("spa", "Español"),
     "spa": ("spa", "Español"),
     "spanish": ("spa", "Español"),
+    "西班牙语": ("spa", "Español"),
     "pt": ("por", "Português"),
     "por": ("por", "Português"),
     "portuguese": ("por", "Português"),
@@ -282,6 +295,8 @@ def prepare_mux_tracks_from_generation(
     mode: str,
     target_lang: str | None = None,
     strip_punctuation: bool = False,
+    wrap_lines: bool = True,
+    options: SubtitleOptions | None = None,
     source_lang: str | None = None,
 ) -> PreparedMuxTracks:
     """Render verified archive cues into temporary UTF-8 SRT file(s) under `tmp/mux/<mux_id>/`.
@@ -292,6 +307,10 @@ def prepare_mux_tracks_from_generation(
     if mode not in VALID_MUX_MODES:
         raise AppError("INVALID_MODE", f"不支持的封装模式：{mode}")
 
+    eff_opts = options or SubtitleOptions(
+        strip_punctuation=strip_punctuation,
+        wrap_lines=wrap_lines,
+    )
     mux_id = uuid.uuid4().hex[:12]
     stage_dir = (paths.mux_tmp_dir / mux_id).resolve()
     tracks: list[MuxSubtitleTrack] = []
@@ -300,19 +319,20 @@ def prepare_mux_tracks_from_generation(
 
     try:
         stage_dir.mkdir(parents=True, exist_ok=True)
+        _manifest, archive = load_verified_bilingual_archive(gen_dir)
         if mode == "dual":
-            tr_srt, tr_n, eff_target_lang, eff_source_lang = render_srt_from_generation(
-                gen_dir,
+            tr_srt, tr_n, eff_target_lang, eff_source_lang = render_srt_from_archive(
+                archive,
                 mode="zh",
                 target_lang=target_lang,
-                strip_punctuation=strip_punctuation,
+                options=eff_opts,
                 source_lang=source_lang,
             )
-            orig_srt, orig_n, _tl2, eff_source_lang = render_srt_from_generation(
-                gen_dir,
+            orig_srt, orig_n, _tl2, eff_source_lang = render_srt_from_archive(
+                archive,
                 mode="ja_only",
                 target_lang=eff_target_lang,
-                strip_punctuation=strip_punctuation,
+                options=eff_opts,
                 source_lang=eff_source_lang,
             )
             if tr_n <= 0 or orig_n <= 0:
@@ -330,11 +350,11 @@ def prepare_mux_tracks_from_generation(
             tracks.append(MuxSubtitleTrack(path=tr_path, language=tr_iso, title=tr_title, default=True))
             tracks.append(MuxSubtitleTrack(path=orig_path, language=src_iso, title=src_title, default=False))
         else:
-            srt_text, cue_cnt, eff_target_lang, eff_source_lang = render_srt_from_generation(
-                gen_dir,
+            srt_text, cue_cnt, eff_target_lang, eff_source_lang = render_srt_from_archive(
+                archive,
                 mode=mode,
                 target_lang=target_lang,
-                strip_punctuation=strip_punctuation,
+                options=eff_opts,
                 source_lang=source_lang,
             )
             if cue_cnt <= 0:
@@ -514,28 +534,6 @@ def _next_mkv_candidate(base_dest: Path, counter: int) -> Path:
     return base_dest.with_name(f"{base_dest.stem}.{counter}{base_dest.suffix}")
 
 
-def _move_no_overwrite(src: Path, dst: Path) -> None:
-    """Atomically move `src` to `dst` without overwriting; raises `FileExistsError` if `dst` exists."""
-    if os.name == "nt":
-        # Windows `MoveFileW` (`os.rename`) fails atomically with `FileExistsError` when `dst` exists
-        # across NTFS, exFAT, FAT32, and SMB/NAS shares, without ever falling back to `os.replace()`.
-        last_perm: PermissionError | None = None
-        for attempt in range(4):
-            try:
-                os.rename(src, dst)
-                return
-            except FileExistsError:
-                raise
-            except PermissionError as exc:
-                last_perm = exc
-                time.sleep(0.05 * (attempt + 1))
-        if last_perm is not None:
-            raise last_perm
-        return
-    os.link(src, dst)
-    src.unlink(missing_ok=True)
-
-
 def _commit_mux_file(
     tmp_mkv: Path,
     target_mkv: Path,
@@ -625,76 +623,50 @@ def run_mkv_mux(
         cmd = build_mkv_mux_command(ffmpeg_exe, src_video, summary, prepared.tracks, tmp_mkv)
 
         started_t = time.monotonic()
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **_no_window_kwargs(),
-        )
-
-        stderr_chunks: list[str] = []
+        dur_us = max(1.0, summary.duration_s * 1_000_000.0) if summary.duration_s > 0 else 0.0
         progress_state = {"pct": 0.0}
+        last_reported = {"pct": -1.0, "t": started_t}
 
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
+        def _on_progress_line(raw: str) -> None:
+            line = raw.strip()
+            if line.startswith("out_time_us=") and dur_us > 0.0:
+                val_s = line.split("=", 1)[1].strip()
+                if val_s.lstrip("-").isdigit():
+                    us = max(0, int(val_s))
+                    progress_state["pct"] = min(0.99, us / dur_us)
+            elif line == "progress=end":
+                progress_state["pct"] = 0.99
+
+        def _on_poll() -> None:
+            if on_progress is None:
                 return
-            for line in proc.stderr:
-                stderr_chunks.append(line)
+            now = time.monotonic()
+            pct = progress_state["pct"]
+            if pct - last_reported["pct"] >= 0.05 or (
+                pct > last_reported["pct"] and now - last_reported["t"] >= 2.0
+            ):
+                last_reported["pct"] = pct
+                last_reported["t"] = now
+                on_progress(pct)
 
-        def _drain_progress() -> None:
-            if proc.stdout is None:
-                return
-            dur_us = max(1.0, summary.duration_s * 1_000_000.0) if summary.duration_s > 0 else 0.0
-            for raw in proc.stdout:
-                line = raw.strip()
-                if line.startswith("out_time_us=") and dur_us > 0.0:
-                    val_s = line.split("=", 1)[1].strip()
-                    if val_s.lstrip("-").isdigit():
-                        us = max(0, int(val_s))
-                        progress_state["pct"] = min(0.99, us / dur_us)
-                elif line == "progress=end":
-                    progress_state["pct"] = 0.99
-
-        t_err = threading.Thread(target=_drain_stderr, daemon=True)
-        t_out = threading.Thread(target=_drain_progress, daemon=True)
-        t_err.start()
-        t_out.start()
-
-        last_reported_pct = -1.0
-        last_reported_t = started_t
         try:
-            while proc.poll() is None:
-                if cancel_event is not None and cancel_event.is_set():
-                    terminate_process_tree(proc, timeout_s=5.0)
-                    raise JobCancelledError("封装任务已取消")
-                now = time.monotonic()
-                pct = progress_state["pct"]
-                if on_progress is not None and (
-                    pct - last_reported_pct >= 0.05 or (pct > last_reported_pct and now - last_reported_t >= 2.0)
-                ):
-                    last_reported_pct = pct
-                    last_reported_t = now
-                    try:
-                        on_progress(pct)
-                    except Exception:
-                        pass
-                time.sleep(0.15)
-        except BaseException:
-            terminate_process_tree(proc, timeout_s=5.0)
-            raise
-        finally:
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
+            proc = run_cancellable_command(
+                cmd,
+                cancel_event=cancel_event,
+                timeout_s=None,
+                on_stdout_line=_on_progress_line,
+                on_poll=_on_poll,
+            )
+        except JobCancelledError as exc:
+            raise JobCancelledError("封装任务已取消") from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AppError("MUX_FAILED", f"无法启动 FFmpeg 封装 MKV：{exc}") from exc
 
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("封装任务已取消")
 
         if proc.returncode != 0:
-            err_tail = "".join(stderr_chunks).strip()[-320:]
+            err_tail = (proc.stderr or "").strip()[-320:]
             raise AppError(
                 "MUX_FAILED",
                 f"FFmpeg 封装 MKV 失败（退出码 {proc.returncode}）：{err_tail or '请检查源视频与目标目录权限。'}",

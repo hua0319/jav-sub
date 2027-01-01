@@ -25,13 +25,13 @@ from core.gpu import (
     terminate_process_tree,
     validate_vulkan_device_identity,
 )
-from core.hub import (
+from core.hub import resolve_gguf_files
+from core.llama_runtime import (
     REQUIRED_BASE_GGML_DLLS,
     REQUIRED_CUDA_BACKEND_DLL,
     REQUIRED_VULKAN_DLL,
     ensure_llama_runtime,
     probe_ggml_discrete_gpus,
-    resolve_gguf_files,
     runtime_spec_for_backend,
 )
 from core.paths import WorkspacePaths, no_window_kwargs as _no_window_kwargs
@@ -343,6 +343,9 @@ class LlamaServerManager:
         finally:
             log_fh.close()
 
+        with self._lock:
+            self._proc = proc
+
         base_url = f"http://127.0.0.1:{port}"
         startup_timeout = float(snapshot.get("LOCAL_TRANSLATION_STARTUP_TIMEOUT_S", 300.0))
         deadline = time.monotonic() + startup_timeout
@@ -357,10 +360,10 @@ class LlamaServerManager:
                         if (rc & 0xFFFFFFFF) in (0xC0000135, 0xC000007B):
                             raise AppError(
                                 "LLAMACPP_MISSING",
-                                f"本地翻译引擎缺少运行库或 DLL 不兼容（退出码 {format_exit_code(rc)}），请检查运行库完整性、显卡驱动与 VC++ 运行库，详见 logs/llamacpp_server.log。",
+                                f"本地翻译引擎缺少运行库或 DLL 不兼容（退出码 {format_exit_code(rc)}），请检查运行库完整性、显卡驱动与 VC++ 运行库，详见 logs/{log_name}。",
                             )
                         raise FatalCudaError(
-                            f"本地翻译引擎启动失败（退出码 {format_exit_code(rc)}），请检查显存占用与 logs/llamacpp_server.log。"
+                            f"本地翻译引擎启动失败（退出码 {format_exit_code(rc)}），请检查显存占用与 logs/{log_name}。"
                         )
                     if time.monotonic() >= deadline:
                         raise AppError(
@@ -375,7 +378,7 @@ class LlamaServerManager:
                         pass
                     time.sleep(0.25)
         except BaseException:
-            terminate_process_tree(proc, timeout_s=5.0)
+            self.shutdown()
             raise
 
         endpoint = LocalServerEndpoint(
@@ -384,7 +387,8 @@ class LlamaServerManager:
             plan=plan,
         )
         with self._lock:
-            self._proc = proc
+            if self._proc is None:
+                self._proc = proc
             self.gpu.set_llm_draining(False)
         if on_status is not None:
             on_status(f"本地翻译服务已就绪（{plan.parallel} 并发槽位）")

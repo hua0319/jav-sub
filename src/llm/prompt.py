@@ -459,9 +459,6 @@ def _match_glossary_entries(
     return matched
 
 
-_filter_glossary_for_text = _match_glossary_entries
-
-
 def _strip_think_blocks(raw_output: str) -> str:
     cleaned = _THINK_BLOCK_RE.sub("", raw_output or "")
     close_idx = cleaned.lower().rfind("</think>")
@@ -484,7 +481,7 @@ def build_local_delimiter_messages(
     norm_style = normalize_style_text(style)
     lines = [str(cues[i].get("text", "")).strip() for i in requested_ids]
     joined = f"\n{delimiter}\n".join(lines)
-    matched = _filter_glossary_for_text("\n".join(lines), list(glossary_entries))
+    matched = _match_glossary_entries("\n".join(lines), list(glossary_entries))
     has_dual = any("\n" in ln and ln.startswith(("—", "―", "-")) for ln in lines)
 
     parts: list[str] = []
@@ -598,7 +595,7 @@ def build_local_single_messages(
             if has_times and "end" in other:
                 cur_end = float(other.get("end", 0.0))
 
-    matched = _filter_glossary_for_text(src, list(glossary_entries))
+    matched = _match_glossary_entries(src, list(glossary_entries))
     has_dual = "\n" in src and src.startswith(("—", "―", "-"))
     is_cont = bool(cue.get("continues_from_previous") or cue.get("continues_into_next"))
     has_bg = bool(prev_lines or next_lines)

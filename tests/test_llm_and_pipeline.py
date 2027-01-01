@@ -129,7 +129,7 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
         "俺のちんこすごい", "我的肉棒好厉害", target_lang="简体中文", glossary_entries=zh_entries
     ) == []
     # Common non-sexual words containing ちんこ/チンコ must not false-match auto body terms.
-    from llm.prompt import _filter_glossary_for_text
+    from llm.prompt import _match_glossary_entries
 
     for normal_ja, normal_zh in (
         ("パチンコ店に行く", "去弹珠店"),
@@ -137,7 +137,7 @@ def test_prompt_style_dynamic_terms_slash_glossary_and_cache_key() -> None:
         ("ぱちんこ", "弹珠机"),
         ("がちんこ", "来真的"),
     ):
-        assert _filter_glossary_for_text(normal_ja, zh_entries) == []
+        assert _match_glossary_entries(normal_ja, zh_entries) == []
         assert check_cue_issues(normal_ja, normal_zh, target_lang="简体中文", glossary_entries=zh_entries) == []
     assert check_cue_issues(
         "パチンコ帰りにチンコ出す", "从弹珠店回来掏出那里", target_lang="简体中文", glossary_entries=zh_entries
@@ -275,7 +275,7 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     repaired_out = translator.translate_cues(repair_cues, snap)
     assert repaired_out == ["修复成功", "正常译文"]
 
-    # Single-cue truncation shrinks context across retries until bare cue succeeds on attempt 2.
+    # Single-cue truncation drops the full-film prefix immediately on attempt 1.
     single_has_prefix: list[bool] = []
 
     def _single_shrinks_context(messages: list[dict[str, str]], **_kw: Any) -> str:
@@ -289,7 +289,7 @@ def test_translator_narrows_truncated_batches_and_repairs_kana(
     monkeypatch.setattr(translator_mod, "call_openai_chat", _single_shrinks_context)
     out_single = translator.translate_cues([{"id": 0, "text": "単文テスト"}], snap)
     assert out_single == ["单句缩减上下文成功"]
-    assert single_has_prefix == [True, True, False]
+    assert single_has_prefix == [True, False]
 
 
 def test_openai_chat_transport_endpoints_payload_and_errors(
@@ -1247,9 +1247,8 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     import os
     import types
 
-    import cli as cli_mod
-    from core import gpu as gpu_mod
-    from core import hub as hub_mod
+    from core.gpu import discovery as gpu_mod
+    from core import llama_runtime as rt_mod
     from core.errors import AppError, FatalCudaError
     from core.gpu import GpuCoordinator, GpuDeviceInfo
     import llm.local_server as ls_mod
@@ -1325,8 +1324,8 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     (rt_dir / "install-meta.json").write_text(
         json.dumps(
             {
-                "version": hub_mod.PINNED_LLAMACPP_VERSION,
-                "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG,
+                "version": rt_mod.PINNED_LLAMACPP_VERSION,
+                "tag": rt_mod.PINNED_LLAMACPP_ABI_TAG,
                 "backend": "vulkan",
                 "devices": [
                     "Vulkan1: AMD Radeon RX 7800 XT (16368 MiB, 14500 MiB free)",
@@ -1449,8 +1448,10 @@ def test_vulkan_vram_planner_server_flags_and_cli_doctor(
     monkeypatch.setattr(ls_mod.subprocess, "Popen", _fake_popen)
 
     # 3. CLI `doctor` (text + --json) surfaces AMD Vulkan backend and runtime cleanly.
-    monkeypatch.setattr(cli_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
+    import app.diagnostics as diag_mod
+
+    monkeypatch.setattr(diag_mod, "find_media_tool", lambda name, _p=None: Path(f"C:/bin/{name}.exe"))
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _s=None: [amd_8g])
     rc_json = run_cli(["doctor", "--json"], paths=ws)
     assert rc_json == 0
     doc_json = json.loads(capsys.readouterr().out)
@@ -1724,7 +1725,7 @@ def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
 ) -> None:
     import os
 
-    from core import hub as hub_mod
+    from core import llama_runtime as rt_mod
     from core.gpu import GpuCoordinator, GpuDeviceInfo
     import llm.local_server as ls_mod
     from llm.prompt import has_residual_kana
@@ -1780,7 +1781,7 @@ def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
     for dll in ("ggml.dll", "ggml-base.dll", "ggml-cuda.dll", "llama.dll", "cublas64_13.dll"):
         (rt_dir / dll).write_bytes(b"cuda")
     (rt_dir / "install-meta.json").write_text(
-        json.dumps({"version": hub_mod.PINNED_LLAMACPP_VERSION, "tag": hub_mod.PINNED_LLAMACPP_ABI_TAG, "backend": "cuda"}),
+        json.dumps({"version": rt_mod.PINNED_LLAMACPP_VERSION, "tag": rt_mod.PINNED_LLAMACPP_ABI_TAG, "backend": "cuda"}),
         encoding="utf-8",
     )
     fake_gguf = ws.models_dir / "hymt3.gguf"
@@ -1796,7 +1797,7 @@ def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
         ),
     )
     monkeypatch.setattr(
-        hub_mod,
+        rt_mod,
         "probe_gpus",
         lambda _s=None: [GpuDeviceInfo(index=0, name="RTX 4060 Ti", total_mb=8188, free_mb=7200, used_mb=988, compute_cap="8.9")],
     )
@@ -2070,11 +2071,14 @@ def test_zero_dialogue_skips_empty_srt_and_guards_archive_reexport_mux_and_cli(
             ),
             encoding="utf-8",
         )
-        assert pub_mod.peek_generation_archive(str(bad_dir)) == (False, False, False, 0, 0)
+        from core.archive import peek_generation_archive
+
+        assert peek_generation_archive(str(bad_dir)) == (False, False, False, 0, 0)
 
 
 def test_publish_archive_records_degraded_summary_and_peek_reads_it(tmp_path: Path) -> None:
-    from pipeline.publisher import peek_generation_archive, publish_job_outputs
+    from core.archive import peek_generation_archive
+    from pipeline.publisher import publish_job_outputs
 
     ws = WorkspacePaths(tmp_path / "deg_summary_ws")
     ws.ensure_runtime_dirs()

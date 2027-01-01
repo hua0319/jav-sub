@@ -193,6 +193,14 @@
                 </label>
               </div>
 
+              <div class="switch-row" title="默认开启，导出 SRT 时自动将较长字幕拆分为两行；关闭后长字幕保持单行显示（仍保留双语上下行与双人对话换行），重新导出归档时同样即时生效">
+                <span>长字幕自动拆行</span>
+                <label class="switch">
+                  <input type="checkbox" id="wrap-lines" checked>
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
               <label class="field">
                 <span class="field-label">翻译引擎</span>
                 <select id="translation-backend">
@@ -359,7 +367,7 @@
         </div>
       </header>
 
-      <div class="jobs-pane" id="job-area">
+      <div class="jobs-pane">
         <div class="gpu-banner" id="gpu-alert" hidden></div>
 
         <div class="job-list" id="job-list"></div>
@@ -457,7 +465,7 @@
   <!-- What's New Post-Update Modal -->
   <div class="modal-backdrop" id="whats-new-modal" hidden>
     <div class="modal-dialog whats-new-dialog" role="dialog" aria-modal="true" aria-labelledby="whats-new-title">
-      <div class="modal-header whats-new-header">
+      <div class="modal-header">
         <div class="whats-new-head-main">
           <span class="whats-new-check" aria-hidden="true">
             <svg class="icon-sm" viewBox="0 0 24 24">
@@ -500,7 +508,7 @@
         </button>
       </div>
       <div class="modal-body storage-modal-body">
-        <div class="storage-overview" id="storage-overview">
+        <div class="storage-overview">
           <span class="storage-overview-label">已统计占用</span>
           <span class="storage-cleaning-badge" id="storage-cleaning-badge" hidden>正在清理...</span>
           <span class="storage-overview-size" id="storage-total-size">--</span>

@@ -45,9 +45,9 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
 --------
 
 * 请解压到普通可写目录并预留约 10 GB 空间，勿放在 C:\Program Files。
-* 需要 >= 8 GB 显存的独立显卡（NVIDIA Turing 及以上支持 CUDA 13；旧款 N 卡、AMD 与 Intel Arc 走 Vulkan）。
-* 反馈问题时请附 logs\ 下对应的 .run.log、app-<PID>.log 或 asr-worker-*.log 片段，
-  请勿附带 API Key 或 config\config.json。
+* 需要 >= 6 GB 显存的独立显卡（本地 7B 翻译推荐 >= 8 GB；NVIDIA Turing 及以上支持 CUDA 13；旧款 N 卡、AMD 与 Intel Arc 走 Vulkan）。
+* 反馈问题时请附 logs\jobs\ 下对应的 .run.log，或 logs\ 下的 app-<PID>.log、
+  asr-worker-*.log / llamacpp_server*.log 片段，请勿附带 API Key 或 config\config.json。
 
 常用命令行参数
 --------------
@@ -62,7 +62,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --yes                           自动确认交互提示
   jav-sub-cli.cmd --reinstall                     重新安装 .venv 运行环境
   jav-sub-cli.cmd --install-only                  仅完成安装/自检/升级后退出
-  jav-sub-cli.cmd run sample-a.mp4 --json         无头命令行生成字幕并输出 JSONL（支持 --set AUDIO_PREFETCH_CONCURRENCY / GPU_MAX_WORKERS / ASR_DEGRADED_TOLERANCE）
+  jav-sub-cli.cmd run sample-a.mp4 --json         无头命令行生成字幕并输出 JSONL（支持 --no-wrap-lines / --set GPU_MAX_WORKERS / ASR_DEGRADED_TOLERANCE）
   jav-sub-cli.cmd jobs list --json                查看任务（另支持 show/subtitles/reexport/mux/retranslate/retry [--mode|--failed]/delete）
   jav-sub-cli.cmd models status --json            查看模型状态（另支持 prepare/list-api/check/update）
   jav-sub-cli.cmd models prepare --runtime-only   仅准备并自检本地推理运行库（不下载模型）

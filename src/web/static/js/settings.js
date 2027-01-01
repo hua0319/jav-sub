@@ -136,6 +136,8 @@ export function saveFormPreferences() {
 let readinessHasWarnings = false;
 let latestSidebarModelUpdate = null;
 let modelUpdateSeq = 0;
+let readinessReqSeq = 0;
+let lastProbedCudaWarn = '';
 
 function updateReadinessPanelVisibility() {
   const panel = byId('panel-model-requirements');
@@ -190,11 +192,22 @@ export async function refreshModelRequirements(probeCuda = false) {
   const panel = byId('panel-model-requirements');
   const notice = byId('model-requirements-notice');
   if (!panel || !notice) return;
+  const reqSeq = ++readinessReqSeq;
   const startSeq = modelUpdateSeq;
   try {
-    const { data } = await requestJson(`/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`);
+    const { data } = await requestJson(
+      `/api/model-requirements?probe_cuda=${probeCuda ? 'true' : 'false'}`,
+      { noCoalesce: true }
+    );
+    if (reqSeq !== readinessReqSeq) return;
     const missing = (data.items || []).filter((it) => !it.ready);
-    const cudaWarn = (data.cuda && data.cuda.warning) || '';
+    let cudaWarn = '';
+    if (data.cuda && data.cuda.checked) {
+      cudaWarn = String(data.cuda.warning || '');
+      lastProbedCudaWarn = cudaWarn;
+    } else {
+      cudaWarn = lastProbedCudaWarn;
+    }
     notice.textContent = '';
     if (cudaWarn) {
       const warnDiv = document.createElement('div');
@@ -250,6 +263,7 @@ export function initSettingsController() {
   const modeSel = byId('r-mode');
   const filterVocCheckbox = byId('filter-vocalisations');
   const stripPunctCheckbox = byId('strip-punctuation');
+  const wrapLinesCheckbox = byId('wrap-lines');
 
   const cnMirrorEnabled = byId('cn-mirror-enabled');
   const proxyEnabled = byId('proxy-enabled');
@@ -261,14 +275,14 @@ export function initSettingsController() {
   const proxyResult = byId('proxy-test-result');
 
   const combobox = createModelCombobox(modelInput, modelList);
-  let dirtyFields = new Set();
+  const dirtyFields = new Set();
+  const savingSwitches = new Set();
   let testingProxy = false;
   let savingProxy = false;
   let proxyFieldsDirty = false;
   let savedProxy = { enabled: false, protocol: 'http', host: '', port: '' };
+  let lastSavedBackend = 'llamacpp';
   let savingCnMirror = false;
-  let savingFilterVoc = false;
-  let savingStripPunct = false;
   let tuneAutoOpened = false;
 
   function syncBackendVisibility() {
@@ -288,9 +302,11 @@ export function initSettingsController() {
     if (!translationSummaryTag) return;
     const filterOn = Boolean(filterVocCheckbox && filterVocCheckbox.checked);
     const stripOn = Boolean(stripPunctCheckbox && stripPunctCheckbox.checked);
+    const wrapOff = Boolean(wrapLinesCheckbox && !wrapLinesCheckbox.checked);
     const flags = [];
     if (filterOn) flags.push('过滤');
     if (stripOn) flags.push('去标点');
+    if (wrapOff) flags.push('不拆行');
     const suffix = flags.length ? ` · ${flags.join(' · ')}` : '';
     if (modeSel && modeSel.value === 'ja_only') {
       translationSummaryTag.textContent = flags.length ? `仅日文${suffix}` : '仅日文 · 已跳过';
@@ -450,54 +466,51 @@ export function initSettingsController() {
     modeSel.addEventListener('change', syncTranslationSummary);
   }
 
-  filterVocCheckbox.addEventListener('change', async () => {
-    const nextVal = Boolean(filterVocCheckbox.checked);
-    savingFilterVoc = true;
-    filterVocCheckbox.disabled = true;
-    try {
-      const { data } = await requestJson('/api/settings', {
-        method: 'POST',
-        body: { SUBTITLE_FILTER_VOCALISATIONS: nextVal },
-      });
-      filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
-      syncTranslationSummary();
-      showToast(
-        filterVocCheckbox.checked ? '已开启纯喘息 / 语气词过滤' : '已关闭纯喘息 / 语气词过滤',
-        'ok'
-      );
-    } catch (err) {
-      filterVocCheckbox.checked = !nextVal;
-      syncTranslationSummary();
-      showToast(err.message, 'error');
-    } finally {
-      savingFilterVoc = false;
-      filterVocCheckbox.disabled = false;
-    }
-  });
+  const instantToggles = [
+    {
+      el: filterVocCheckbox,
+      settingKey: 'SUBTITLE_FILTER_VOCALISATIONS',
+      readResp: (d) => Boolean(d.filter_vocalisations),
+      onMsg: '已开启纯喘息 / 语气词过滤',
+      offMsg: '已关闭纯喘息 / 语气词过滤',
+    },
+    {
+      el: stripPunctCheckbox,
+      settingKey: 'SUBTITLE_STRIP_PUNCTUATION',
+      readResp: (d) => Boolean(d.strip_punctuation),
+      onMsg: '已开启去除标点符号',
+      offMsg: '已关闭去除标点符号',
+    },
+    {
+      el: wrapLinesCheckbox,
+      settingKey: 'SUBTITLE_WRAP_LINES',
+      readResp: (d) => d.wrap_lines !== false,
+      onMsg: '已开启长字幕自动拆行',
+      offMsg: '已关闭长字幕自动拆行',
+    },
+  ];
 
-  if (stripPunctCheckbox) {
-    stripPunctCheckbox.addEventListener('change', async () => {
-      const nextVal = Boolean(stripPunctCheckbox.checked);
-      savingStripPunct = true;
-      stripPunctCheckbox.disabled = true;
+  for (const cfg of instantToggles) {
+    if (!cfg.el) continue;
+    cfg.el.addEventListener('change', async () => {
+      const nextVal = Boolean(cfg.el.checked);
+      savingSwitches.add(cfg.settingKey);
+      cfg.el.disabled = true;
       try {
         const { data } = await requestJson('/api/settings', {
           method: 'POST',
-          body: { SUBTITLE_STRIP_PUNCTUATION: nextVal },
+          body: { [cfg.settingKey]: nextVal },
         });
-        stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
+        cfg.el.checked = cfg.readResp(data);
         syncTranslationSummary();
-        showToast(
-          stripPunctCheckbox.checked ? '已开启去除标点符号' : '已关闭去除标点符号',
-          'ok'
-        );
+        showToast(cfg.el.checked ? cfg.onMsg : cfg.offMsg, 'ok');
       } catch (err) {
-        stripPunctCheckbox.checked = !nextVal;
+        cfg.el.checked = !nextVal;
         syncTranslationSummary();
         showToast(err.message, 'error');
       } finally {
-        savingStripPunct = false;
-        stripPunctCheckbox.disabled = false;
+        savingSwitches.delete(cfg.settingKey);
+        cfg.el.disabled = false;
       }
     });
   }
@@ -616,7 +629,11 @@ export function initSettingsController() {
     btnFetchModels.disabled = true;
     try {
       if (apiKeyInput.value.trim() || dirtyFields.has('api-base-url')) {
-        await saveTranslationSettings(false);
+        const saveRes = await saveTranslationSettings(false);
+        if (saveRes && saveRes.apiKeyCleared) {
+          apiKeyInput.focus();
+          return;
+        }
       }
       const q = encodeURIComponent(baseUrlInput.value.trim());
       const { data } = await requestJson(`/api/models?base_url=${q}`, { noCoalesce: true });
@@ -634,19 +651,36 @@ export function initSettingsController() {
 
   async function saveTranslationSettings(notify = true) {
     const payload = {};
+    const submittedRaw = new Map();
     for (const b of translationBindings) {
+      submittedRaw.set(b.el.id, b.el.value);
       payload[b.key] = b.read ? b.read(b.el) : b.el.value.trim();
     }
-    if (apiKeyInput.value.trim()) {
-      payload.API_KEY = apiKeyInput.value.trim();
+    const submittedKey = apiKeyInput.value;
+    if (submittedKey.trim()) {
+      payload.API_KEY = submittedKey.trim();
     }
+    const prevBackend = lastSavedBackend;
     const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
-    dirtyFields.clear();
-    syncDirtyUi();
-    apiKeyInput.value = '';
+    for (const b of translationBindings) {
+      if (b.el.value === submittedRaw.get(b.el.id)) {
+        dirtyFields.delete(b.el.id);
+      }
+    }
+    if (apiKeyInput.value === submittedKey) {
+      dirtyFields.delete(apiKeyInput.id);
+      apiKeyInput.value = '';
+    }
+    const backendChanged = (data.translation_backend || 'llamacpp') !== prevBackend;
     applyLoadedSettings(data);
-    await refreshModelRequirements(false);
-    if (notify) showToast('翻译设置已保存', 'ok');
+    await refreshModelRequirements(backendChanged);
+    const apiKeyCleared = Boolean(data.api_key_cleared);
+    if (apiKeyCleared) {
+      showToast('API 地址来源已变更，已自动清除旧 API Key，请重新填写', 'warn', 5500);
+    } else if (notify) {
+      showToast('翻译设置已保存', 'ok');
+    }
+    return { apiKeyCleared };
   }
 
   btnSave.addEventListener('click', async () => {
@@ -661,6 +695,7 @@ export function initSettingsController() {
   });
 
   function applyLoadedSettings(data) {
+    lastSavedBackend = data.translation_backend || 'llamacpp';
     for (const b of translationBindings) {
       if (!dirtyFields.has(b.el.id)) {
         b.el.value = b.load(data);
@@ -671,11 +706,10 @@ export function initSettingsController() {
     modelPreview.textContent = data.model ? `当前模型：${data.model}` : '';
     syncStyleUi();
 
-    if (!savingFilterVoc) {
-      filterVocCheckbox.checked = Boolean(data.filter_vocalisations);
-    }
-    if (stripPunctCheckbox && !savingStripPunct) {
-      stripPunctCheckbox.checked = Boolean(data.strip_punctuation);
+    for (const cfg of instantToggles) {
+      if (cfg.el && !savingSwitches.has(cfg.settingKey)) {
+        cfg.el.checked = cfg.readResp(data);
+      }
     }
 
     if (cnMirrorEnabled && !savingCnMirror) {

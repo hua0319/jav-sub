@@ -11,6 +11,7 @@ assert.ok(source.includes('export function syncSubtitleModeLabels'), 'missing sy
 assert.ok(source.includes('/api/proxy/test'), 'missing proxy test endpoint');
 assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
 assert.ok(source.includes('CN_MIRROR_ENABLED'), 'missing CN_MIRROR_ENABLED setting binding');
+assert.ok(source.includes('SUBTITLE_WRAP_LINES'), 'missing SUBTITLE_WRAP_LINES setting binding');
 assert.ok(!source.includes('config/config.json'), 'toast should not leak internal config path');
 assert.ok(!source.includes('alert('), 'settings.js must not call blocking alert()');
 assert.ok(

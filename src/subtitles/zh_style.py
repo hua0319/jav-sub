@@ -134,14 +134,23 @@ def format_target_cue(
     target_lang: str = "简体中文",
     line_max_units: float = 16.0,
     strip_punctuation: bool = False,
+    wrap_lines: bool = True,
 ) -> str:
     raw = str(text or "").replace("\\n", "\n").strip()
     if not raw:
         return ""
     if not is_chinese_target(target_lang):
         cleaned = _MARKUP_TAG_RE.sub("", raw)
+        raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned.split("\n") if ln.strip()]
+        if len(raw_lines) == 2 and all(ln.startswith(("—", "―", "-")) for ln in raw_lines):
+            if strip_punctuation:
+                stripped = [strip_subtitle_punctuation(ln) for ln in raw_lines]
+                return "\n".join(ln for ln in stripped if ln)
+            return "\n".join(raw_lines)
         prepared = strip_subtitle_punctuation(cleaned) if strip_punctuation else cleaned
         lines = [re.sub(r"\s+", " ", ln).strip() for ln in prepared.split("\n") if ln.strip()]
+        if not wrap_lines:
+            return " ".join(lines)
         return "\n".join(lines[:2]) if len(lines) <= 2 else " ".join(lines)
     converted = convert_chinese_variant(raw, target_lang)
     raw_lines = [ln.strip() for ln in converted.split("\n") if ln.strip()]
@@ -153,4 +162,4 @@ def format_target_cue(
     normalized = normalize_zh_subtitle_text(converted)
     if strip_punctuation:
         normalized = strip_subtitle_punctuation(normalized)
-    return wrap_zh_subtitle_text(normalized, line_max_units=line_max_units)
+    return wrap_zh_subtitle_text(normalized, line_max_units=(line_max_units if wrap_lines else 0.0))

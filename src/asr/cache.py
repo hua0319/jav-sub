@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from asr.quality import detect_segment_anomalies
 from core.settings import ConfigSnapshot
 
 logger = logging.getLogger(__name__)
@@ -71,8 +72,13 @@ def _is_corruption_error(exc: BaseException) -> bool:
     )
 
 
-def _validate_segments(raw: Any) -> list[dict[str, Any]] | None:
-    """Strictly validate cached ASR segments; returns None on any malformed entry while keeping `[]` silence."""
+def _validate_segments(
+    raw: Any,
+    *,
+    source_lang: str = "",
+    has_custom_prompt: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Strictly validate cached ASR segments (including Issue #49 language-aware anomaly checks)."""
     if not isinstance(raw, list):
         return None
     if not raw:
@@ -113,6 +119,12 @@ def _validate_segments(raw: Any) -> list[dict[str, Any]] | None:
                 "text": text,
             }
         )
+    if detect_segment_anomalies(
+        validated,
+        source_lang=source_lang,
+        has_custom_prompt=has_custom_prompt,
+    ):
+        return None
     return validated
 
 
@@ -210,7 +222,14 @@ class AsrChunkCache:
             except sqlite3.Error:
                 pass
 
-    def get(self, signature: str, pcm_sha256: str) -> list[dict[str, Any]] | None:
+    def get(
+        self,
+        signature: str,
+        pcm_sha256: str,
+        *,
+        source_lang: str = "",
+        has_custom_prompt: bool = False,
+    ) -> list[dict[str, Any]] | None:
         if not self.enabled or not signature or not pcm_sha256:
             return None
         conn = self._ensure_conn(create=False)
@@ -226,13 +245,17 @@ class AsrChunkCache:
                 raw_blob, last_accessed = row[0], int(row[1] or 0)
                 raw_text = raw_blob.decode("utf-8") if isinstance(raw_blob, (bytes, bytearray)) else str(raw_blob)
                 parsed = json.loads(raw_text)
-                segments = _validate_segments(parsed)
+                segments = _validate_segments(
+                    parsed,
+                    source_lang=source_lang,
+                    has_custom_prompt=has_custom_prompt,
+                )
                 if segments is not None:
                     now = int(time.time())
                     if now - last_accessed >= _TOUCH_UPDATE_THRESHOLD_S:
                         self._pending_touches.add((signature, pcm_sha256))
                     return segments
-                logger.warning("ASR 缓存条目内容损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
+                logger.warning("ASR 缓存条目内容异常或损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
                 return None
         except (UnicodeDecodeError, ValueError):
             logger.warning("ASR 缓存条目 JSON 损坏，按未命中处理：%s/%s", signature, pcm_sha256[:8])
@@ -246,10 +269,17 @@ class AsrChunkCache:
         signature: str,
         pcm_sha256: str,
         segments: list[dict[str, Any]],
+        *,
+        source_lang: str = "",
+        has_custom_prompt: bool = False,
     ) -> bool:
         if not self.enabled or not signature or not pcm_sha256:
             return False
-        validated = _validate_segments(segments)
+        validated = _validate_segments(
+            segments,
+            source_lang=source_lang,
+            has_custom_prompt=has_custom_prompt,
+        )
         if validated is None:
             logger.warning("拒绝写入格式异常的 ASR 缓存条目：%s/%s", signature, pcm_sha256[:8])
             return False

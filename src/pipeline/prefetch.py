@@ -34,9 +34,7 @@ from filelock import FileLock, Timeout as FileLockTimeout
 from core.errors import AppError, JobCancelledError
 from core.events import AppEvent, EventBus
 from core.media import (
-    PREFETCH_DISK_RESERVE_BYTES,
     MediaProbeInfo,
-    check_prefetch_disk_space,  # re-exported for callers/tests
     compute_media_fingerprint,
     extract_audio_16k_wav,
     get_wav_duration,
@@ -71,14 +69,9 @@ __all__ = [
     "AUTO_SLOW_EXTRACT_MIN_ELAPSED_S",
     "AUTO_WAIT_HINT_MIN_S",
     "MAX_PREFETCH_CONCURRENCY",
-    "PREFETCH_DISK_RESERVE_BYTES",
-    "AudioDiskBudget",
-    "AudioEvent",
     "AudioPhase",
-    "AudioPrefetchManager",
     "AudioScheduler",
     "PrefetchCandidate",
-    "check_prefetch_disk_space",
     "source_scope_key",
 ]
 
@@ -246,7 +239,7 @@ class AudioScheduler:
         self._session_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self._session_dir = self.paths.prefetch_tmp_dir / self._session_id
 
-        self._events: queue.Queue[tuple[AudioEvent, Any]] = queue.Queue()
+        self._events: queue.SimpleQueue[tuple[AudioEvent, Any]] = queue.SimpleQueue()
         self._seq_counter = itertools.count(1)
         self._live_cancel_snapshot: tuple[threading.Event, ...] = ()
         self._loop_exited = threading.Event()
@@ -1096,8 +1089,6 @@ class AudioScheduler:
         self._events.put((AudioEvent.QUEUE_CHANGED, (list(candidates) if candidates is not None else None, seq, reply)))
         return int(self._wait_future(reply, fallback_on_exit=0))
 
-    schedule = update_queue
-
     def claim_foreground(self, key: str, *, needs_audio: bool = True) -> None:
         if not self._loop_exited.is_set():
             self._events.put((AudioEvent.CLAIM_FG, (str(key), bool(needs_audio))))
@@ -1144,16 +1135,20 @@ class AudioScheduler:
             raise JobCancelledError("调度器已关闭")
         state_kind, payload, owned_fg = begin_res
 
+        def _cleanup_late_extract_delivery(fut: Future[Any]) -> None:
+            if not fut.cancelled() and fut.exception() is None:
+                delivered = fut.result()
+                if delivered is not None and delivered[1] is not None:
+                    _cleanup_attempt_dir(delivered[1], stop_at=self._session_dir)
+
         try:
             if cancel_event is not None and cancel_event.is_set():
                 if state_kind == "ready" and payload[1] is not None:
                     _cleanup_attempt_dir(payload[1], stop_at=self._session_dir)
                 elif state_kind in ("wait_extract", "wait_probe"):
                     self._events.put((AudioEvent.ABORT_FG_WAIT, k))
-                    if state_kind == "wait_extract" and payload.done() and not payload.cancelled() and payload.exception() is None:
-                        delivered = payload.result()
-                        if delivered is not None and delivered[1] is not None:
-                            _cleanup_attempt_dir(delivered[1], stop_at=self._session_dir)
+                    if state_kind == "wait_extract":
+                        payload.add_done_callback(_cleanup_late_extract_delivery)
                 raise JobCancelledError("任务已取消")
 
             ready_tuple: tuple[Any, ...] | None = None
@@ -1171,10 +1166,7 @@ class AudioScheduler:
                         payload, cancel_event, on_cancel=lambda: self._events.put((AudioEvent.ABORT_FG_WAIT, k))
                     )
                 except JobCancelledError:
-                    if payload.done() and not payload.cancelled() and payload.exception() is None:
-                        delivered = payload.result()
-                        if delivered is not None and delivered[1] is not None:
-                            _cleanup_attempt_dir(delivered[1], stop_at=self._session_dir)
+                    payload.add_done_callback(_cleanup_late_extract_delivery)
                     raise
             elif state_kind == "wait_probe":
                 reused_plan = self._wait_future(
@@ -1276,16 +1268,12 @@ class AudioScheduler:
             if owned_fg:
                 self.release_foreground(k)
 
-    acquire_or_prepare = acquire_audio
-
     def cancel(self, key: str, *, wait_timeout_s: float = 4.0) -> None:
         if self._loop_exited.is_set():
             return
         done = threading.Event()
         self._events.put((AudioEvent.CANCEL, (str(key), done)))
         done.wait(timeout=wait_timeout_s)
-
-    cancel_job = cancel
 
     def pause(self, *, wait_timeout_s: float = 4.0) -> None:
         if self._loop_exited.is_set():
@@ -1317,6 +1305,3 @@ class AudioScheduler:
                 except Exception:
                     pass
         self._thread.join(timeout=0.5)
-
-
-AudioPrefetchManager = AudioScheduler

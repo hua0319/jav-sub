@@ -26,7 +26,8 @@ CLI_SUBCOMMANDS = frozenset({"run", "doctor", "config", "jobs", "models", "stora
 
 
 def _pick_server_port(preferred: int) -> int:
-    for port in range(preferred, preferred + 40):
+    start = max(1, min(65535, int(preferred)))
+    for port in range(start, min(start + 40, 65536)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind(("127.0.0.1", port))
@@ -119,64 +120,67 @@ def main(argv: list[str] | None = None) -> int:
 
     instance_lock = WorkspaceInstanceLock(paths)
     instance_lock.acquire()
-
+    app: object | None = None
+    server: object | None = None
+    srv_thread: threading.Thread | None = None
     restart_for_update = threading.Event()
-    settings = SettingsManager(paths)
-    snap = settings.current()
-    port = _pick_server_port(int(snap.get("JAV_SUB_PORT", 2233)))
-    url = f"http://127.0.0.1:{port}"
-
-    import uvicorn
-    from web.app import create_app
-
-    app = create_app(
-        paths=paths,
-        settings=settings,
-        instance_lock=instance_lock,
-        on_restart_for_update=restart_for_update.set,
-    )
-
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-        access_log=False,
-    )
-    server = uvicorn.Server(config)
-    srv_thread = threading.Thread(target=server.run, name="uvicorn-server", daemon=True)
-    srv_thread.start()
-
-    deadline = time.monotonic() + 15.0
-    while not server.started and srv_thread.is_alive() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    if not server.started:
-        instance_lock.release()
-        try:
-            print("启动本地控制台服务失败，请查看 logs/ 日志。", file=sys.stderr, flush=True)
-        except OSError:
-            pass
-        return 1
 
     try:
-        print(f"jav-sub 已启动: {url}", flush=True)
-    except OSError:
-        logging.getLogger(__name__).debug("Stdout unavailable while printing startup URL: %s", url)
+        settings = SettingsManager(paths)
+        snap = settings.current()
+        port = _pick_server_port(int(snap.get("JAV_SUB_PORT", 2233)))
+        url = f"http://127.0.0.1:{port}"
 
-    window_ref: list[object] = []
+        import uvicorn
+        from web.app import create_app
 
-    def _watch_update_restart() -> None:
-        restart_for_update.wait()
-        server.should_exit = True
-        if window_ref:
+        app = create_app(
+            paths=paths,
+            settings=settings,
+            instance_lock=instance_lock,
+            on_restart_for_update=restart_for_update.set,
+        )
+
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        srv_thread = threading.Thread(target=server.run, name="uvicorn-server", daemon=True)
+        srv_thread.start()
+
+        deadline = time.monotonic() + 15.0
+        while not server.started and srv_thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not server.started:
             try:
-                window_ref[0].destroy()  # type: ignore[attr-defined]
-            except Exception:
+                print("启动本地控制台服务失败，请查看 logs/ 日志。", file=sys.stderr, flush=True)
+            except OSError:
                 pass
+            return 1
 
-    threading.Thread(target=_watch_update_restart, daemon=True).start()
+        try:
+            print(f"jav-sub 已启动: {url}", flush=True)
+        except OSError:
+            logging.getLogger(__name__).debug("Stdout unavailable while printing startup URL: %s", url)
 
-    try:
+        window_ref: list[object] = []
+
+        def _watch_update_restart() -> None:
+            restart_for_update.wait()
+            if server is not None:
+                server.should_exit = True
+            if window_ref:
+                try:
+                    window_ref[0].destroy()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+        threading.Thread(target=_watch_update_restart, daemon=True).start()
+
         if headless_server:
             while srv_thread.is_alive() and not server.should_exit:
                 time.sleep(0.25)
@@ -231,13 +235,17 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        server.should_exit = True
-        srv_thread.join(timeout=6.0)
-        try:
-            app.state.runtime.shutdown()
-        except Exception:
-            pass
-        preserved = getattr(app.state.runtime, "preserved_job_ids", None)
+        if server is not None:
+            server.should_exit = True
+        if srv_thread is not None:
+            srv_thread.join(timeout=6.0)
+        runtime_obj = getattr(getattr(app, "state", None), "runtime", None) if app is not None else None
+        if runtime_obj is not None:
+            try:
+                runtime_obj.shutdown()
+            except Exception:
+                pass
+        preserved = getattr(runtime_obj, "preserved_job_ids", None) if runtime_obj is not None else None
         instance_lock.release(preserve_job_ids=preserved or set(), sweep_tmp=preserved is not None)
 
     return RESTART_FOR_UPDATE_EXIT_CODE if restart_for_update.is_set() else 0

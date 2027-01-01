@@ -8,6 +8,7 @@ from typing import Any
 from core.errors import AppError
 from core.paths import Path, write_json_atomic, write_text_atomic
 from subtitles.ja_style import format_ja_cue
+from subtitles.options import SubtitleOptions
 from subtitles.zh_style import format_target_cue
 
 _SRT_TS_RE = re.compile(
@@ -146,9 +147,15 @@ def build_srt_and_bilingual_records(
     mode: str = "zh",
     target_lang: str = "简体中文",
     strip_punctuation: bool = False,
+    wrap_lines: bool = True,
+    options: SubtitleOptions | None = None,
     source_lang: str = "",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Render SRT text and structured cue records for `zh` / `bilingual` / `ja_only`."""
+    eff_opts = options or SubtitleOptions(
+        strip_punctuation=strip_punctuation,
+        wrap_lines=wrap_lines,
+    )
     blocks: list[str] = []
     records: list[dict[str, Any]] = []
     srt_idx = 0
@@ -163,14 +170,20 @@ def build_srt_and_bilingual_records(
         ja_styled = (
             format_ja_cue(
                 ja_raw,
-                strip_punctuation=strip_punctuation,
+                strip_punctuation=eff_opts.strip_punctuation,
+                wrap_lines=eff_opts.wrap_lines,
                 source_lang=source_lang,
             )
             if mode != "zh"
             else ""
         )
         tr_styled = (
-            format_target_cue(tr_raw, target_lang=target_lang, strip_punctuation=strip_punctuation)
+            format_target_cue(
+                tr_raw,
+                target_lang=target_lang,
+                strip_punctuation=eff_opts.strip_punctuation,
+                wrap_lines=eff_opts.wrap_lines,
+            )
             if mode != "ja_only"
             else ""
         )

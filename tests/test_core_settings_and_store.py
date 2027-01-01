@@ -416,7 +416,7 @@ def test_store_pause_guards_conflict_update_audio_and_cancel_priority(tmp_path: 
         listed, _, _ = store.list_jobs()
         assert [j["id"] for j in listed] == [j1, j2]
 
-        assert store.has_active_jobs() is True
+        assert store.has_paused_jobs() is True and store.has_inflight_jobs() is False
         assert {j1, j2}.issubset(store.failed_job_ids())
         with pytest.raises(OutputConflictError):
             store.submit_batch(
@@ -440,7 +440,7 @@ def test_store_pause_guards_conflict_update_audio_and_cancel_priority(tmp_path: 
         action2, _ = store.request_cancel(j2)
         assert action2 == "cancelled"
         assert store._is_queue_paused_in_tx() is False
-        assert store.has_active_jobs() is False
+        assert store.has_inflight_jobs() is False and store.has_paused_jobs() is False
 
         # submit_and_start inserts atomically as running so Web's claim_next_queued_job cannot steal CLI jobs.
         cli_job = store.submit_and_start(

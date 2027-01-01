@@ -323,6 +323,82 @@ class SubtitleTranslator:
 
         return [translations.get(i, "") for i in range(total)]
 
+    @staticmethod
+    def _collect_suspect_ids(
+        cues: list[dict[str, Any]],
+        translations: dict[int, str],
+        *,
+        target_lang: str,
+        glossary_entries: list[GlossaryEntry],
+    ) -> list[int]:
+        return [
+            i
+            for i in range(len(cues))
+            if check_cue_issues(
+                str(cues[i].get("text", "")),
+                translations.get(i),
+                target_lang=target_lang,
+                glossary_entries=glossary_entries,
+            )
+        ]
+
+    @staticmethod
+    def _verify_no_empty_translations(translations: dict[int, str], total: int) -> None:
+        empty_remaining = [
+            i for i in range(total) if not str(translations.get(i) or "").strip()
+        ]
+        if empty_remaining:
+            raise AppError(
+                "EMPTY_TRANSLATIONS",
+                f"仍有 {len(empty_remaining)} 条字幕译文为空（首条 ID {empty_remaining[0]}），任务已失败退出。",
+            )
+
+    @staticmethod
+    def _build_repair_hints(ja_source: bool, *, use_zh: bool) -> tuple[str, str]:
+        if ja_source:
+            stage1 = (
+                "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
+                if use_zh
+                else "The previous translation retained kana, echoed Japanese, or missed glossary terms; translate completely and naturally."
+            )
+            stage2 = (
+                "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
+                if use_zh
+                else "Never output any Japanese hiragana or katakana; translate completely into the target language."
+            )
+        else:
+            stage1 = (
+                "上一次译文存在照抄原文或漏用术语表，请完整自然地译为目标语言。"
+                if use_zh
+                else "The previous translation echoed the source text or missed glossary terms; translate completely and naturally."
+            )
+            stage2 = (
+                "严禁照抄原文，必须完整自然地翻译为目标语言。"
+                if use_zh
+                else "Never echo the source text; translate completely into the target language."
+            )
+        return (stage1, stage2)
+
+    @staticmethod
+    def _commit_batch_result(
+        *,
+        state_lock: threading.Lock,
+        translations: dict[int, str],
+        cache: FilmTranslationCache,
+        batch_ids: list[int],
+        result: dict[int, str],
+        progress_box: list[int],
+        total: int,
+        on_stage: Callable[[str, int, int], None] | None,
+    ) -> None:
+        cache.update_many(result)
+        with state_lock:
+            translations.update(result)
+            progress_box[0] += len(batch_ids)
+            current_done = min(total, progress_box[0])
+            if on_stage is not None:
+                on_stage("translating", current_done, total)
+
     def _execute_api_translation_and_repair(
         self,
         *,
@@ -358,9 +434,10 @@ class SubtitleTranslator:
             max_source_chars=max_source_chars,
         )
         state_lock = threading.Lock()
-        done_cues = total - len(pending_ids)
+        done_box = [total - len(pending_ids)]
+        prefix_disabled = False
         if on_stage is not None:
-            on_stage("translating", done_cues, total)
+            on_stage("translating", done_box[0], total)
 
         def _translate_span(
             ids: list[int],
@@ -371,11 +448,12 @@ class SubtitleTranslator:
             eff_cancel: Any = None,
         ) -> dict[int, str]:
             """Iteratively translate `ids`, bisecting format/truncation failures on strict progress."""
+            nonlocal prefix_disabled
             active_cancel = eff_cancel if eff_cancel is not None else cancel_event
             collected: dict[int, str] = {}
-            stack: list[tuple[list[int], int, int]] = [(list(ids), radius, ctx_chars)]
+            stack: list[tuple[list[int], int, int, bool]] = [(list(ids), radius, ctx_chars, True)]
             while stack:
-                span_ids, cur_radius, cur_ctx = stack.pop()
+                span_ids, cur_radius, cur_ctx, allow_prefix = stack.pop()
                 if active_cancel is not None and active_cancel.is_set():
                     raise JobCancelledError("任务已取消")
 
@@ -397,6 +475,13 @@ class SubtitleTranslator:
                         if eff_radius == 0
                         else (min(cur_ctx, 800) if (is_single and prev_truncated) else cur_ctx)
                     )
+                    with state_lock:
+                        use_prefix = (
+                            full_prefix is not None
+                            and allow_prefix
+                            and not prefix_disabled
+                            and eff_radius > 0
+                        )
                     messages = build_batch_messages(
                         source_ctx,
                         span_ids,
@@ -406,7 +491,7 @@ class SubtitleTranslator:
                         term_male=term_male_raw,
                         term_female=term_female_raw,
                         source_lang=source_lang,
-                        full_prefix_json=full_prefix if eff_radius > 0 else None,
+                        full_prefix_json=full_prefix if use_prefix else None,
                         focus_radius=eff_radius,
                         focus_context_chars=eff_ctx,
                         repair_hint=repair_hint,
@@ -423,7 +508,7 @@ class SubtitleTranslator:
                             raise FormatRetryError("本批译文全部为空")
                         collected.update(parsed)
                         if missing:
-                            stack.append((missing, cur_radius, cur_ctx))
+                            stack.append((missing, cur_radius, cur_ctx, allow_prefix))
                         resolved = True
                         break
                     except (JobCancelledError, AppError):
@@ -431,6 +516,15 @@ class SubtitleTranslator:
                     except (ResponseTruncatedError, FormatRetryError) as exc:
                         last_err = exc
                         prev_truncated = isinstance(exc, ResponseTruncatedError)
+                        is_ctx_overflow = bool(getattr(exc, "context_overflow", False))
+                        if prev_truncated and use_prefix:
+                            allow_prefix = False
+                            if is_ctx_overflow:
+                                with state_lock:
+                                    prefix_disabled = True
+                                # Retry the same span once without the oversized full prefix before bisecting.
+                                if not is_single and attempt == 0:
+                                    continue
                         if not is_single and (prev_truncated or attempt >= 1):
                             break
 
@@ -440,8 +534,9 @@ class SubtitleTranslator:
                     mid = len(span_ids) // 2
                     half_r = max(1, cur_radius // 2)
                     half_ctx = max(600, cur_ctx // 2)
-                    stack.append((span_ids[mid:], half_r, half_ctx))
-                    stack.append((span_ids[:mid], half_r, half_ctx))
+                    next_allow_prefix = allow_prefix and not prev_truncated
+                    stack.append((span_ids[mid:], half_r, half_ctx, next_allow_prefix))
+                    stack.append((span_ids[:mid], half_r, half_ctx, next_allow_prefix))
                     continue
                 raise AppError(
                     "TRANSLATION_FAILED",
@@ -450,29 +545,27 @@ class SubtitleTranslator:
             return collected
 
         def _run_batch(batch_ids: list[int], eff_cancel: Any) -> None:
-            nonlocal done_cues
             result = _translate_span(batch_ids, eff_cancel=eff_cancel)
-            cache.update_many(result)
-            with state_lock:
-                translations.update(result)
-                done_cues += len(batch_ids)
-                current_done = done_cues
-            if on_stage is not None:
-                on_stage("translating", min(total, current_done), total)
+            self._commit_batch_result(
+                state_lock=state_lock,
+                translations=translations,
+                cache=cache,
+                batch_ids=batch_ids,
+                result=result,
+                progress_box=done_box,
+                total=total,
+                on_stage=on_stage,
+            )
 
         _run_cancellable_pool(workers, batches, _run_batch, cancel_event)
 
         # --- Localized Repair Pass (Stage 1: contextual, Stage 2: strict no-kana prompt) ---
-        suspect_ids = [
-            i
-            for i in range(total)
-            if check_cue_issues(
-                str(cues[i].get("text", "")),
-                translations.get(i),
-                target_lang=target_lang,
-                glossary_entries=glossary_entries,
-            )
-        ]
+        suspect_ids = self._collect_suspect_ids(
+            cues,
+            translations,
+            target_lang=target_lang,
+            glossary_entries=glossary_entries,
+        )
         if not suspect_ids:
             return
 
@@ -485,17 +578,15 @@ class SubtitleTranslator:
             max_items=min(12, batch_size),
             max_source_chars=1200,
         )
+        stage1_hint, stage2_hint = self._build_repair_hints(ja_source, use_zh=True)
+        official_target, target_is_zh = map_hymt_target_lang(target_lang)
+        allow_stage2 = target_is_zh or official_target == "English"
         repaired_done = 0
         for r_batch in repair_batches:
             if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelledError("任务已取消")
-            hint = (
-                "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
-                if ja_source
-                else "上一次译文存在照抄原文或漏用术语表，请完整自然地译为目标语言。"
-            )
             try:
-                stage1 = _translate_span(r_batch, repair_hint=hint)
+                stage1 = _translate_span(r_batch, repair_hint=stage1_hint)
                 accepted: dict[int, str] = {}
                 for idx, cand in stage1.items():
                     prev = translations.get(idx, "")
@@ -514,7 +605,6 @@ class SubtitleTranslator:
             except Exception as exc:
                 logger.warning("Repair stage 1 skipped batch %s: %s", r_batch[:3], exc)
 
-            # Stage 2: strict no-kana prompt retry only for cues still exhibiting kana/echo.
             still_kana_or_echo = [
                 idx
                 for idx in r_batch
@@ -528,17 +618,9 @@ class SubtitleTranslator:
                     )
                 )
             ]
-            official_target, target_is_zh = map_hymt_target_lang(target_lang)
-            if still_kana_or_echo and (target_is_zh or official_target == "English"):
+            if still_kana_or_echo and allow_stage2:
                 try:
-                    stage2 = _translate_span(
-                        still_kana_or_echo,
-                        repair_hint=(
-                            "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
-                            if ja_source
-                            else "严禁照抄原文，必须完整自然地翻译为目标语言。"
-                        ),
-                    )
+                    stage2 = _translate_span(still_kana_or_echo, repair_hint=stage2_hint)
                     accepted2: dict[int, str] = {}
                     for idx, cand in stage2.items():
                         prev = translations.get(idx, "")
@@ -561,16 +643,7 @@ class SubtitleTranslator:
             if on_stage is not None:
                 on_stage("repairing", repaired_done, len(suspect_ids))
 
-        # Final verification: fail loudly only if any cue is still completely empty;
-        # never blank out cues that still have best-effort text.
-        empty_remaining = [
-            i for i in range(total) if not str(translations.get(i) or "").strip()
-        ]
-        if empty_remaining:
-            raise AppError(
-                "EMPTY_TRANSLATIONS",
-                f"仍有 {len(empty_remaining)} 条字幕译文为空（首条 ID {empty_remaining[0]}），任务已失败退出。",
-            )
+        self._verify_no_empty_translations(translations, total)
 
     def _execute_local_native_translation_and_repair(
         self,
@@ -594,11 +667,9 @@ class SubtitleTranslator:
         ja_source = is_default_japanese_source(source_lang)
         target_lang = snapshot.target_lang
         style_raw = snapshot.translation_style
-        _official_lang, use_zh = map_hymt_target_lang(target_lang)
-        allow_no_kana_grammar = ja_source and (
-            is_chinese_target(target_lang)
-            or target_lang.strip().lower() in ("english", "en")
-        )
+        official_lang, use_zh = map_hymt_target_lang(target_lang)
+        target_supports_strict = use_zh or is_chinese_target(target_lang) or official_lang == "English"
+        allow_no_kana_grammar = ja_source and target_supports_strict
 
         batches = plan_translation_batches(
             cues,
@@ -608,9 +679,9 @@ class SubtitleTranslator:
             max_gap_s=LOCAL_SCENE_GAP_S,
         )
         state_lock = threading.Lock()
-        done_cues = total - len(pending_ids)
+        done_box = [total - len(pending_ids)]
         if on_stage is not None:
-            on_stage("translating", done_cues, total)
+            on_stage("translating", done_box[0], total)
 
         def _translate_single(
             cue_idx: int,
@@ -714,29 +785,27 @@ class SubtitleTranslator:
             return {idx: _translate_single(idx, eff_cancel=active_cancel) for idx in batch_ids}
 
         def _run_batch(batch_ids: list[int], eff_cancel: Any) -> None:
-            nonlocal done_cues
             result = _translate_batch(batch_ids, eff_cancel=eff_cancel)
-            cache.update_many(result)
-            with state_lock:
-                translations.update(result)
-                done_cues += len(batch_ids)
-                current_done = done_cues
-            if on_stage is not None:
-                on_stage("translating", min(total, current_done), total)
+            self._commit_batch_result(
+                state_lock=state_lock,
+                translations=translations,
+                cache=cache,
+                batch_ids=batch_ids,
+                result=result,
+                progress_box=done_box,
+                total=total,
+                on_stage=on_stage,
+            )
 
         _run_cancellable_pool(workers, batches, _run_batch, cancel_event)
 
-        # --- Localized Repair Pass (Stage 1: contextual 1-cue, Stage 2: no-kana plain GBNF) ---
-        suspect_ids = [
-            i
-            for i in range(total)
-            if check_cue_issues(
-                str(cues[i].get("text", "")),
-                translations.get(i),
-                target_lang=target_lang,
-                glossary_entries=glossary_entries,
-            )
-        ]
+        # --- Localized Repair Pass (Stage 1: contextual 1-cue, Stage 2: no-kana plain GBNF / strict echo) ---
+        suspect_ids = self._collect_suspect_ids(
+            cues,
+            translations,
+            target_lang=target_lang,
+            glossary_entries=glossary_entries,
+        )
         if not suspect_ids:
             return
 
@@ -744,29 +813,7 @@ class SubtitleTranslator:
             on_stage("repairing", 0, len(suspect_ids))
 
         repaired_done = 0
-        if ja_source:
-            stage1_hint = (
-                "上一次译文存在假名残留、照抄日文原文或漏用术语表，请完整自然地译为目标语言。"
-                if use_zh
-                else "The previous translation retained kana, echoed Japanese, or missed glossary terms; translate completely and naturally."
-            )
-            stage2_hint = (
-                "严禁输出任何日文平假名或片假名，必须完全翻译为目标语言。"
-                if use_zh
-                else "Never output any Japanese hiragana or katakana; translate completely into the target language."
-            )
-        else:
-            stage1_hint = (
-                "上一次译文存在照抄原文或漏用术语表，请完整自然地译为目标语言。"
-                if use_zh
-                else "The previous translation echoed the source text or missed glossary terms; translate completely and naturally."
-            )
-            stage2_hint = (
-                "严禁照抄原文，必须完整自然地翻译为目标语言。"
-                if use_zh
-                else "Never echo the source text; translate completely into the target language."
-            )
-
+        stage1_hint, stage2_hint = self._build_repair_hints(ja_source, use_zh=use_zh)
         repaired_cache_updates: dict[int, str] = {}
 
         def _repair_one(idx: int, eff_cancel: Any) -> None:
@@ -801,9 +848,14 @@ class SubtitleTranslator:
                     glossary_entries=glossary_entries,
                 )
             )
-            if still_bad and allow_no_kana_grammar:
+            if still_bad and target_supports_strict:
                 try:
-                    cand2 = _translate_single(idx, forbid_kana=True, repair_hint=stage2_hint, eff_cancel=eff_cancel)
+                    cand2 = _translate_single(
+                        idx,
+                        forbid_kana=allow_no_kana_grammar,
+                        repair_hint=stage2_hint,
+                        eff_cancel=eff_cancel,
+                    )
                     with state_lock:
                         prev2 = translations.get(idx, "")
                         if _should_accept_repair(ja_src, prev2, cand2):
@@ -820,9 +872,8 @@ class SubtitleTranslator:
 
             with state_lock:
                 repaired_done += 1
-                cur_done = repaired_done
-            if on_stage is not None:
-                on_stage("repairing", cur_done, len(suspect_ids))
+                if on_stage is not None:
+                    on_stage("repairing", repaired_done, len(suspect_ids))
 
         try:
             _run_cancellable_pool(workers, suspect_ids, _repair_one, cancel_event)
@@ -830,11 +881,4 @@ class SubtitleTranslator:
             if repaired_cache_updates:
                 cache.update_many(repaired_cache_updates)
 
-        empty_remaining = [
-            i for i in range(total) if not str(translations.get(i) or "").strip()
-        ]
-        if empty_remaining:
-            raise AppError(
-                "EMPTY_TRANSLATIONS",
-                f"仍有 {len(empty_remaining)} 条字幕译文为空（首条 ID {empty_remaining[0]}），任务已失败退出。",
-            )
+        self._verify_no_empty_translations(translations, total)

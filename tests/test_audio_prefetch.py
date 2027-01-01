@@ -99,7 +99,7 @@ def test_prefetch_auto_network_vs_local_manual_bounds_and_70_queue_cap(
     )
     try:
         cands_auto = [PrefetchCandidate(key=f"job-{i}", video_path=vids[i], snapshot=snap_auto) for i in range(5)]
-        assert mgr_local.schedule(cands_auto) == 0
+        assert mgr_local.update_queue(cands_auto) == 0
         assert mgr_local.stats()["extracting"] == 0 and mgr_local.stats()["ready"] == 0
     finally:
         mgr_local.shutdown()
@@ -124,14 +124,14 @@ def test_prefetch_auto_network_vs_local_manual_bounds_and_70_queue_cap(
     try:
         cands_net = [PrefetchCandidate(key=f"job-{i}", video_path=vids[i], snapshot=snap_auto) for i in range(10)]
         mgr_net.set_candidate_provider(lambda: cands_net)
-        assert mgr_net.schedule() == 1
+        assert mgr_net.update_queue() == 1
         deadline = time.monotonic() + 5.0
         while mgr_net.stats()["ready"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
         assert mgr_net.stats()["ready"] == 1
         assert mgr_net.stats()["extracting"] == 0
         # Calling schedule() again must NOT exceed B + R <= 1.
-        assert mgr_net.schedule() == 0
+        assert mgr_net.update_queue() == 0
         assert len(extracted_order) == 1
     finally:
         mgr_net.shutdown()
@@ -179,7 +179,7 @@ def test_prefetch_auto_network_vs_local_manual_bounds_and_70_queue_cap(
     )
     try:
         mgr_70.set_candidate_provider(lambda: cands_mixed)
-        assert mgr_70.schedule() == 3
+        assert mgr_70.update_queue() == 3
         time.sleep(0.08)
         st = mgr_70.stats()
         assert st["extracting"] + st["ready"] <= 3
@@ -190,7 +190,7 @@ def test_prefetch_auto_network_vs_local_manual_bounds_and_70_queue_cap(
             time.sleep(0.02)
         assert mgr_70.stats()["ready"] == 3
         assert mgr_70.stats()["extracting"] == 0
-        assert mgr_70.schedule() == 0
+        assert mgr_70.update_queue() == 0
         assert mgr_70.ready_keys() == {"job-00", "job-01", "job-02"}
     finally:
         mgr_70.shutdown()
@@ -235,13 +235,13 @@ def test_prefetch_inflight_adoption_foreground_priority_and_cancel(tmp_path: Pat
     )
     try:
         mgr.set_candidate_provider(lambda: cands)
-        assert mgr.schedule() == 2
+        assert mgr.update_queue() == 2
         assert started_events["v0.mp4"].wait(timeout=3.0)
         assert started_events["v1.mp4"].wait(timeout=3.0)
 
         # 1. Foreground needs v2 (moved-next) while both N=2 slots are occupied -> lowest-priority (v1) is cancelled.
         release_events["v2.mp4"].set()
-        prepared_v2 = mgr.acquire_or_prepare("j2", v2, ws.jobs_tmp_dir / "j2" / "audio", snap_2)
+        prepared_v2 = mgr.acquire_audio("j2", v2, ws.jobs_tmp_dir / "j2" / "audio", snap_2)
         assert prepared_v2.wav_path.is_file()
         assert "v1.mp4" in cancelled_names
         assert extract_counts["v0.mp4"] == 1  # Higher-priority v0 kept running!
@@ -257,7 +257,7 @@ def test_prefetch_inflight_adoption_foreground_priority_and_cancel(tmp_path: Pat
         t_rel = threading.Thread(target=_release_v0_soon)
         t_rel.start()
         statuses: list[str] = []
-        prepared_v0 = mgr.acquire_or_prepare(
+        prepared_v0 = mgr.acquire_audio(
             "j0",
             v0,
             ws.jobs_tmp_dir / "j0" / "audio",
@@ -323,7 +323,7 @@ def test_prefetch_disk_reservation_across_concurrent_workers(
         wav_duration_fn=lambda _p: 1000.0,
     )
     try:
-        assert mgr.schedule(cands) == 3
+        assert mgr.update_queue(cands) == 3
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
             logs = [item["message"] for item in bus.recent_logs()]
@@ -414,7 +414,7 @@ def test_prefetch_adaptive_slow_source_scope_wait_hint_invalidation_and_lock(
 
         # Start prefetch for vb and wait until extraction is in-flight; foreground waits >= 0.05s -> wait hint!
         cand_b = PrefetchCandidate(key="jb", video_path=vb, snapshot=snap_auto)
-        assert mgr.schedule([cand_b]) == 1
+        assert mgr.update_queue([cand_b]) == 1
         deadline = time.monotonic() + 3.0
         while mgr.stats()["extracting"] < 1 and time.monotonic() < deadline:
             time.sleep(0.005)
@@ -429,11 +429,11 @@ def test_prefetch_adaptive_slow_source_scope_wait_hint_invalidation_and_lock(
             disk_reserve_margin_bytes=0,
         )
         try:
-            assert mgr_peer.schedule([PrefetchCandidate(key="peer-j", video_path=vc, snapshot=snap_auto.with_overrides(AUDIO_PREFETCH_CONCURRENCY=1))]) == 0
+            assert mgr_peer.update_queue([PrefetchCandidate(key="peer-j", video_path=vc, snapshot=snap_auto.with_overrides(AUDIO_PREFETCH_CONCURRENCY=1))]) == 0
         finally:
             mgr_peer.shutdown()
 
-        adopted_b = mgr.acquire_or_prepare("jb", vb, ws.jobs_tmp_dir / "jb" / "audio", snap_auto)
+        adopted_b = mgr.acquire_audio("jb", vb, ws.jobs_tmp_dir / "jb" / "audio", snap_auto)
         assert adopted_b.wav_path.is_file()
         # Wait hint emitted once for auto mode.
         hint_logs = [m["message"] for m in bus.recent_logs() if "AUDIO_PREFETCH_CONCURRENCY" in m["message"]]
@@ -478,15 +478,15 @@ def test_prefetch_pause_storage_protection_failure_isolation_and_no_overwrite(tm
             PrefetchCandidate(key="paused_job", video_path=v_ok, snapshot=snap_2),
             PrefetchCandidate(key="fail_job", video_path=v_fail, snapshot=snap_2),
         ]
-        assert mgr.schedule(cands) == 2
+        assert mgr.update_queue(cands) == 2
         deadline = time.monotonic() + 5.0
         while (mgr.stats()["extracting"] > 0 or mgr.stats()["ready"] < 1) and time.monotonic() < deadline:
             time.sleep(0.02)
 
         # Failed prefetch does NOT retry infinitely on next schedule(), and foreground still succeeds!
-        assert mgr.schedule(cands) == 0
+        assert mgr.update_queue(cands) == 0
         assert fail_calls == 1
-        fg_fail = mgr.acquire_or_prepare("fail_job", v_fail, ws.jobs_tmp_dir / "fail_job" / "audio", snap_2)
+        fg_fail = mgr.acquire_audio("fail_job", v_fail, ws.jobs_tmp_dir / "fail_job" / "audio", snap_2)
         assert fg_fail.wav_path.is_file() and fail_calls == 2
 
         # Pause releases prefetch.lock and keeps ready audio; storage clean protects paused_job and cleans orphans!
@@ -508,7 +508,7 @@ def test_prefetch_pause_storage_protection_failure_isolation_and_no_overwrite(tm
         pre_existing = _write_valid_wav(fg_dir / paused_result.wav_name, duration_s=2.0)
         pre_size = pre_existing.stat().st_size
         mgr.resume()
-        adopted = mgr.acquire_or_prepare("paused_job", v_ok, fg_dir, snap_2)
+        adopted = mgr.acquire_audio("paused_job", v_ok, fg_dir, snap_2)
         assert adopted.wav_path == pre_existing
         assert pre_existing.stat().st_size == pre_size
     finally:
@@ -590,7 +590,7 @@ def test_web_runtime_prefetch_lifecycle_move_next_pause_multi_window_and_cleanup
         try:
             with peer_store._tx():
                 peer_store._conn.execute("UPDATE jobs SET status = 'running' WHERE job_id = ?", (ids[2],))
-            rt.prefetch.schedule()
+            rt.prefetch.update_queue()
             assert rt.prefetch.task_phase(ids[2]) is None
             assert rt.prefetch.task_phase(ids[1]) == AudioPhase.READY
             # Restore ids[2] back to queued so the batch completes cleanly.
@@ -623,7 +623,7 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
 ) -> None:
     import json
 
-    import cli as cli_mod
+    import cli.session as cli_sess_mod
     import pipeline.prefetch as pf_mod
     import pipeline.runner as runner_mod
     from cli import run_cli
@@ -640,8 +640,8 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
     def _boom_prefetch(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("dry-run must never create AudioScheduler")
 
-    orig_pf_cls = cli_mod.AudioScheduler
-    monkeypatch.setattr(cli_mod, "AudioScheduler", _boom_prefetch)
+    orig_pf_cls = cli_sess_mod.AudioScheduler
+    monkeypatch.setattr(cli_sess_mod, "AudioScheduler", _boom_prefetch)
     assert (
         run_cli(
             [
@@ -664,7 +664,7 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
     dry_payload = json.loads(capsys.readouterr().out)
     assert dry_payload["ok"] is True and dry_payload["dry_run"] is True
     assert not ws.prefetch_tmp_dir.exists()
-    monkeypatch.setattr(cli_mod, "AudioScheduler", orig_pf_cls)
+    monkeypatch.setattr(cli_sess_mod, "AudioScheduler", orig_pf_cls)
 
     # 2. Real CLI batch prefetches upcoming videos and emits compatible JSONL stream.
     extract_counts: dict[str, int] = {}
@@ -682,7 +682,8 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
     monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
     monkeypatch.setattr(pf_mod, "probe_media_info", _fake_probe)
     monkeypatch.setattr(pf_mod, "extract_audio_16k_wav", _fake_extract)
-    monkeypatch.setattr(pf_mod, "PREFETCH_DISK_RESERVE_BYTES", 0)
+    import pipeline.audio_budget as budget_mod
+    monkeypatch.setattr(budget_mod, "PREFETCH_DISK_RESERVE_BYTES", 0)
     monkeypatch.setattr(
         runner_mod.AsrWorkerManager,
         "transcribe_chunks",
@@ -721,10 +722,10 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
     bg_cancelled = threading.Event()
     bg_started = threading.Event()
     sigint_handlers: list[Any] = []
-    orig_signal = cli_mod.signal.signal
+    orig_signal = cli_sess_mod.signal.signal
 
     def _capture_signal(sig: Any, handler: Any) -> Any:
-        if sig == cli_mod.signal.SIGINT and callable(handler):
+        if sig == cli_sess_mod.signal.SIGINT and callable(handler):
             sigint_handlers.append(handler)
         return orig_signal(sig, handler)
 
@@ -742,12 +743,12 @@ def test_cli_batch_prefetch_dry_run_and_ctrl_c_cancel(
     def _trigger_sigint_in_asr(_self: Any, _specs: Any, _snap: Any, **kw: Any) -> list[dict[str, Any]]:
         bg_started.wait(timeout=3.0)
         assert sigint_handlers
-        sigint_handlers[-1](cli_mod.signal.SIGINT, None)
+        sigint_handlers[-1](cli_sess_mod.signal.SIGINT, None)
         if kw.get("cancel_event") is not None and kw["cancel_event"].is_set():
             raise JobCancelledError("cancelled")
         return []
 
-    monkeypatch.setattr(cli_mod.signal, "signal", _capture_signal)
+    monkeypatch.setattr(cli_sess_mod.signal, "signal", _capture_signal)
     monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _blocking_extract)
     monkeypatch.setattr(pf_mod, "extract_audio_16k_wav", _blocking_extract)
     monkeypatch.setattr(runner_mod.AsrWorkerManager, "transcribe_chunks", _trigger_sigint_in_asr)
@@ -807,16 +808,16 @@ def test_audit_p1_delayed_cancel_slot_isolation_and_attempt_dir_safety(tmp_path:
         disk_reserve_margin_bytes=0,
     )
     try:
-        assert mgr1.schedule([cand_a]) == 1
+        assert mgr1.update_queue([cand_a]) == 1
         assert a_entered.wait(timeout=3.0)
-        mgr1.cancel_job("ja", wait_timeout_s=0.05)
+        mgr1.cancel("ja", wait_timeout_s=0.05)
         # Worker A has NOT exited yet -> slot, reservation, active flag, and lock MUST remain held!
         assert mgr1.has_active_workers() is True
         st = mgr1.stats()
         assert st["extracting"] == 1
         assert st["reserved_bytes"] > 0
         assert mgr1.is_workspace_lock_held() is True
-        assert mgr1.schedule([cand_b]) == 0
+        assert mgr1.update_queue([cand_b]) == 0
         assert not b_started.is_set()
 
         # Once A finishes unwinding, slot & lock release and B can start cleanly.
@@ -859,11 +860,11 @@ def test_audit_p1_delayed_cancel_slot_isolation_and_attempt_dir_safety(tmp_path:
         disk_reserve_margin_bytes=0,
     )
     try:
-        assert mgr2.schedule([cand_a2]) == 1
+        assert mgr2.update_queue([cand_a2]) == 1
         assert old_entered.wait(timeout=3.0)
-        mgr2.cancel_job("ja", wait_timeout_s=0.05)
+        mgr2.cancel("ja", wait_timeout_s=0.05)
         # Reschedule same key while old attempt is still unwinding (N=2 allows 2nd attempt).
-        assert mgr2.schedule([cand_a2]) == 1
+        assert mgr2.update_queue([cand_a2]) == 1
         deadline = time.monotonic() + 3.0
         while mgr2.stats()["ready"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -965,7 +966,7 @@ def test_audit_p1_foreground_disk_reservation_and_adopt_fallback(
         wav_duration_fn=lambda _p: 28800.0,
     )
     try:
-        res_fg = mgr.acquire_or_prepare("j_fg", v_fg, ws.jobs_tmp_dir / "j_fg" / "audio", snap_2)
+        res_fg = mgr.acquire_audio("j_fg", v_fg, ws.jobs_tmp_dir / "j_fg" / "audio", snap_2)
         assert res_fg.wav_path.is_file()
         assert fg_reserved_seen and fg_reserved_seen[0] >= est_one
         deadline = time.monotonic() + 3.0
@@ -997,7 +998,7 @@ def test_audit_p1_foreground_disk_reservation_and_adopt_fallback(
         disk_reserve_margin_bytes=0,
     )
     try:
-        assert mgr_adopt.schedule([PrefetchCandidate(key="j_perm", video_path=v_fg, snapshot=snap_2)]) == 1
+        assert mgr_adopt.update_queue([PrefetchCandidate(key="j_perm", video_path=v_fg, snapshot=snap_2)]) == 1
         deadline = time.monotonic() + 3.0
         while mgr_adopt.stats()["ready"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1010,7 +1011,7 @@ def test_audit_p1_foreground_disk_reservation_and_adopt_fallback(
             lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("AV handle lock")),
         )
         warns: list[str] = []
-        res_fallback = mgr_adopt.acquire_or_prepare(
+        res_fallback = mgr_adopt.acquire_audio(
             "j_perm",
             v_fg,
             ws.jobs_tmp_dir / "j_perm" / "audio",
@@ -1034,7 +1035,7 @@ def test_audit_p2_large_file_fingerprint_event_loop_and_cli_bounds(
 
     import httpx
 
-    import cli as cli_mod
+    import cli.session as cli_sess_mod
     from cli import run_cli
     from core.store import NewJobRequest
     from pipeline.runner import JobRunResult, PipelineRunner
@@ -1085,7 +1086,7 @@ def test_audit_p2_large_file_fingerprint_event_loop_and_cli_bounds(
     rt.submit_jobs(
         [NewJobRequest(video_path=v_loop, output_dir=str(tmp_path), mode="ja_only", target_lang="简体中文", backend="llamacpp")]
     )
-    assert rt.prefetch.schedule([PrefetchCandidate(key="loop_k", video_path=v_loop, snapshot=sm.current())]) == 1
+    assert rt.prefetch.update_queue([PrefetchCandidate(key="loop_k", video_path=v_loop, snapshot=sm.current())]) == 1
     assert delayed_started.wait(timeout=3.0)
 
     timer_elapsed: list[float] = []
@@ -1111,7 +1112,7 @@ def test_audit_p2_large_file_fingerprint_event_loop_and_cli_bounds(
         rt.shutdown()
     assert timer_elapsed and timer_elapsed[0] < 0.12
 
-    # P2 #7: CLI skips AudioPrefetchManager when AUDIO_PREFETCH_CONCURRENCY=0, and caps candidate window to 16.
+    # P2 #7: CLI skips AudioScheduler when AUDIO_PREFETCH_CONCURRENCY=0, and caps candidate window to 16.
     ws_cli = WorkspacePaths(tmp_path / "pf_p2_cli_ws")
     ws_cli.ensure_runtime_dirs()
     vids_25 = [_make_dummy_video(tmp_path / "batch25" / f"s{i:02d}.mp4", f"b{i}".encode()) for i in range(25)]
@@ -1125,9 +1126,9 @@ def test_audit_p2_large_file_fingerprint_event_loop_and_cli_bounds(
 
     monkeypatch.setattr(PipelineRunner, "execute_job", _done_exec)
 
-    orig_pf_cls = cli_mod.AudioScheduler
+    orig_pf_cls = cli_sess_mod.AudioScheduler
     monkeypatch.setattr(
-        cli_mod,
+        cli_sess_mod,
         "AudioScheduler",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("N=0 must not construct AudioScheduler")),
     )
@@ -1161,7 +1162,7 @@ def test_audit_p2_large_file_fingerprint_event_loop_and_cli_bounds(
                 seen_window_sizes.append(len(cands))
                 seen_unique_snaps.append(len({id(c.snapshot) for c in cands}))
 
-    monkeypatch.setattr(cli_mod, "AudioScheduler", _SpyPrefetch)
+    monkeypatch.setattr(cli_sess_mod, "AudioScheduler", _SpyPrefetch)
     out_dir2 = tmp_path / "batch25_out2"
     out_dir2.mkdir()
     rc25 = run_cli(
@@ -1229,10 +1230,10 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
         disk_reserve_margin_bytes=0,
     )
     try:
-        assert mgr.schedule([PrefetchCandidate(key="bg1", video_path=v_bg, snapshot=snap_1)]) == 1
+        assert mgr.update_queue([PrefetchCandidate(key="bg1", video_path=v_bg, snapshot=snap_1)]) == 1
         assert bg_entered.wait(timeout=3.0)
         # Cancel bg1 without waiting for exit (bg1 stays in _inflight_workers).
-        mgr.cancel_job("bg1", wait_timeout_s=0.02)
+        mgr.cancel("bg1", wait_timeout_s=0.02)
         assert mgr.has_active_workers() is True
 
         def _release_soon() -> None:
@@ -1242,7 +1243,7 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
         t_rel = threading.Thread(target=_release_soon)
         t_rel.start()
         t0 = time.perf_counter()
-        res_fg = mgr.acquire_or_prepare("fg1", v_fg, ws.jobs_tmp_dir / "fg1" / "audio", snap_1)
+        res_fg = mgr.acquire_audio("fg1", v_fg, ws.jobs_tmp_dir / "fg1" / "audio", snap_1)
         waited = time.perf_counter() - t0
         t_rel.join(timeout=3.0)
         assert res_fg.wav_path.is_file()
@@ -1286,9 +1287,9 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
         disk_reserve_margin_bytes=0,
     )
     try:
-        assert mgr_auto.schedule([PrefetchCandidate(key="net_bg", video_path=v_bg, snapshot=snap_auto)]) == 1
+        assert mgr_auto.update_queue([PrefetchCandidate(key="net_bg", video_path=v_bg, snapshot=snap_auto)]) == 1
         assert bg_entered.wait(timeout=3.0)
-        res_local = mgr_auto.acquire_or_prepare("loc_fg", v_fg, ws.jobs_tmp_dir / "loc_fg" / "audio", snap_auto)
+        res_local = mgr_auto.acquire_audio("loc_fg", v_fg, ws.jobs_tmp_dir / "loc_fg" / "audio", snap_auto)
         assert res_local.wav_path.is_file()
         assert peak_active == 1
     finally:
@@ -1336,7 +1337,7 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
 
         def _run_fg() -> None:
             try:
-                mgr_probe.acquire_or_prepare("ext_fg", v_fg, ws.jobs_tmp_dir / "ext_fg" / "audio", snap_2)
+                mgr_probe.acquire_audio("ext_fg", v_fg, ws.jobs_tmp_dir / "ext_fg" / "audio", snap_2)
             except BaseException as exc:
                 fg_err.append(exc)
 
@@ -1344,7 +1345,7 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
         t_fg.start()
         assert probe_entered.wait(timeout=3.0)
         # External submit/schedule while foreground is in ffprobe MUST be blocked (returns 0)!
-        assert mgr_probe.schedule([cand_ext_bg]) == 0
+        assert mgr_probe.update_queue([cand_ext_bg]) == 0
         probe_release.set()
         t_fg.join(timeout=5.0)
         assert not fg_err
@@ -1408,7 +1409,7 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
             [NewJobRequest(video_path=v_bg, output_dir=str(tmp_path), mode="ja_only", target_lang="简体中文", backend="llamacpp")]
         )
         jid_b = ids_q[0]
-        assert rt_p22.prefetch.schedule(
+        assert rt_p22.prefetch.update_queue(
             [PrefetchCandidate(key=jid_b, video_path=v_bg, snapshot=sm_p22.current())]
         ) == 1
         deadline = time.monotonic() + 3.0
@@ -1424,7 +1425,7 @@ def test_audit_round2_strict_slot_wait_probe_gate_cancel_last_paused_and_claim_p
             ids_c, _ = rt_p22.submit_jobs(
                 [NewJobRequest(video_path=v_c, output_dir=str(tmp_path), mode="ja_only", target_lang="简体中文", backend="llamacpp")]
             )
-            rt_p22.prefetch.schedule(
+            rt_p22.prefetch.update_queue(
                 [PrefetchCandidate(key=ids_c[0], video_path=v_c, snapshot=sm_p22.current())]
             )
             # jid_b's prefetched entry & WAV MUST remain intact!
@@ -1496,7 +1497,7 @@ def test_audit_round3_foreground_disk_priority_claim_gate_hol_brake_and_ready_re
                 [NewJobRequest(video_path=vb, output_dir=str(tmp_path), mode="ja_only", target_lang="简体中文", backend="llamacpp")]
             )
             assert (
-                rt_a.prefetch.schedule([PrefetchCandidate(key=ids_b[0], video_path=vb, snapshot=snap_2)])
+                rt_a.prefetch.update_queue([PrefetchCandidate(key=ids_b[0], video_path=vb, snapshot=snap_2)])
                 == 0
             )
         finally:
@@ -1523,13 +1524,13 @@ def test_audit_round3_foreground_disk_priority_claim_gate_hol_brake_and_ready_re
         cand_b = PrefetchCandidate(key="jb", video_path=vb, snapshot=snap_2)
         cand_c = PrefetchCandidate(key="jc", video_path=vc, snapshot=snap_2)
         # First schedule under N=1-equivalent (only B runs first, hits low_disk_space).
-        assert mgr_hol.schedule([cand_b]) == 1
+        assert mgr_hol.update_queue([cand_b]) == 1
         deadline = time.monotonic() + 3.0
         while mgr_hol.has_active_workers() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert mgr_hol.task_phase("jb") == AudioPhase.PLANNED
         # Subsequent schedule with [B, C] MUST stop at B and NOT leapfrog to prefetch C!
-        mgr_hol.schedule([cand_b, cand_c])
+        mgr_hol.update_queue([cand_b, cand_c])
         deadline = time.monotonic() + 3.0
         while mgr_hol.has_active_workers() and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1567,7 +1568,7 @@ def test_audit_round3_foreground_disk_priority_claim_gate_hol_brake_and_ready_re
     )
     try:
         cand_c2 = PrefetchCandidate(key="jc_ready", video_path=vc, snapshot=snap_2)
-        assert mgr_rec.schedule([cand_c2]) == 1
+        assert mgr_rec.update_queue([cand_c2]) == 1
         deadline = time.monotonic() + 3.0
         while mgr_rec.stats()["ready"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1594,7 +1595,7 @@ def test_audit_round3_foreground_disk_priority_claim_gate_hol_brake_and_ready_re
     )
     try:
         with pytest.raises(AppError) as disk_exc:
-            mgr_full.acquire_or_prepare("jb_full", vb, ws.jobs_tmp_dir / "jb_full" / "audio", snap_2)
+            mgr_full.acquire_audio("jb_full", vb, ws.jobs_tmp_dir / "jb_full" / "audio", snap_2)
         assert disk_exc.value.code == "INSUFFICIENT_DISK_SPACE"
     finally:
         mgr_full.shutdown()
@@ -1701,7 +1702,7 @@ def test_audit_round4_cli_single_wav_disk_guard_pcm_budget_parity_and_same_batch
         wav_duration_fn=lambda _p: dur_36h,
     )
     try:
-        assert mgr_pcm.schedule([PrefetchCandidate(key="r_cand", video_path=v_ready, snapshot=snap_2)]) == 1
+        assert mgr_pcm.update_queue([PrefetchCandidate(key="r_cand", video_path=v_ready, snapshot=snap_2)]) == 1
         deadline = time.monotonic() + 3.0
         while mgr_pcm.stats()["ready"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1757,7 +1758,7 @@ def test_audit_round4_cli_single_wav_disk_guard_pcm_budget_parity_and_same_batch
     try:
         cand_b = PrefetchCandidate(key="jb", video_path=vb, snapshot=snap_2)
         cand_c = PrefetchCandidate(key="jc", video_path=vc, snapshot=snap_2)
-        assert mgr_batch.schedule([cand_b, cand_c]) == 2
+        assert mgr_batch.update_queue([cand_b, cand_c]) == 2
         deadline = time.monotonic() + 3.0
         while mgr_batch.has_active_workers() and time.monotonic() < deadline:
             time.sleep(0.02)

@@ -379,9 +379,9 @@ def test_mkv_mux_safety_boundaries_locking_cancel_and_web_api(
     monkeypatch.undo()
 
     # 3b. CLI OSError (e.g. permission denied) returns structured JSON `EXPORT_FAILED` (P2).
-    import cli as cli_mod
+    import cli.jobs as cli_jobs_mod
 
-    monkeypatch.setattr(cli_mod, "run_mkv_mux", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("access denied")))
+    monkeypatch.setattr(cli_jobs_mod, "run_mkv_mux", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("access denied")))
     assert run_cli(["jobs", "mux", jid, "--json"], paths=ws) == 4
     err_os = json.loads(capsys.readouterr().out)
     assert err_os["ok"] is False and err_os["code"] == "EXPORT_FAILED"
@@ -494,14 +494,14 @@ def test_mkv_mux_safety_boundaries_locking_cancel_and_web_api(
         rt_web = app.state.runtime
         entered = threading.Event()
         release_worker = threading.Event()
-        orig_run = rt_web._run_mux_worker
+        orig_run = rt_web.mux_ctrl._run_worker
 
         def _slow_worker(*args: Any, **kwargs: Any) -> None:
             entered.set()
             release_worker.wait(timeout=5.0)
             orig_run(*args, **kwargs)
 
-        monkeypatch.setattr(rt_web, "_run_mux_worker", _slow_worker)
+        monkeypatch.setattr(rt_web.mux_ctrl, "_run_worker", _slow_worker)
         try:
             r1 = client.post(f"/api/jobs/{jid}/mux", json={"mode": "zh", "output_dir": ""})
             assert r1.status_code == 200 and r1.json()["state"] == "running"
@@ -518,7 +518,7 @@ def test_mkv_mux_safety_boundaries_locking_cancel_and_web_api(
             assert r_ok_cancel.status_code == 200
         finally:
             release_worker.set()
-            monkeypatch.setattr(rt_web, "_run_mux_worker", orig_run)
+            monkeypatch.setattr(rt_web.mux_ctrl, "_run_worker", orig_run)
             deadline2 = time.monotonic() + 10.0
             while time.monotonic() < deadline2 and rt_web.is_mux_running():
                 time.sleep(0.05)

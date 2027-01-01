@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.errors import AppError
 from core.paths import WorkspacePaths, default_paths, write_json_atomic
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("SUBTITLE_LINGER_S", "float", "0.35", minimum=0.0, maximum=3.0),
     SettingSpec("SUBTITLE_FILTER_VOCALISATIONS", "bool", "0", ui_writable=True),
     SettingSpec("SUBTITLE_STRIP_PUNCTUATION", "bool", "0", ui_writable=True),
+    SettingSpec("SUBTITLE_WRAP_LINES", "bool", "1", ui_writable=True),
     # Translation settings
     SettingSpec(
         "TRANSLATION_BACKEND",
@@ -182,7 +184,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     # Shared managed llama.cpp runtime & local translation settings
     SettingSpec("GPU_BACKEND", "choice", "auto", choices=VALID_GPU_BACKENDS),
     SettingSpec("GPU_MAX_WORKERS", "auto_or_int", "auto", minimum=1, maximum=8),
-    SettingSpec("GPU_MIN_PHYSICAL_VRAM_MB", "int", "7168", minimum=1024, maximum=131072),
+    SettingSpec("GPU_MIN_PHYSICAL_VRAM_MB", "int", "5120", minimum=0, maximum=131072),
     SettingSpec("LLAMACPP_SERVER_PATH", "text", ""),
     SettingSpec("LLAMACPP_AUTO_DOWNLOAD", "bool", "1"),
     SettingSpec("LOCAL_TRANSLATION_MODEL_REPO", "text", "tencent/Hy-MT3-7B-GGUF"),
@@ -288,6 +290,27 @@ def normalize_base_url(url: str) -> str:
     return cleaned.rstrip("/")
 
 
+def url_origin(raw_url: str) -> tuple[str, str, int] | None:
+    """Return normalized `(scheme, hostname, port)` for an HTTP(S) URL, or `None` if empty/invalid."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return None
+    try:
+        normalized = normalize_base_url(cleaned)
+    except ValueError:
+        return None
+    parts = urlsplit(normalized)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, host, int(port))
+
+
 def validate_hf_endpoint(endpoint: str) -> str:
     cleaned = (endpoint or "").strip().rstrip("/")
     if not cleaned:
@@ -374,17 +397,24 @@ def _parse_float(
 
 
 class ConfigSnapshot:
-    """Immutable, validated configuration snapshot frozen for a single job or request."""
+    """Validated configuration snapshot frozen for a job or request (`proxy_url` also honors live `JAV_SUB_CLI_PROXY`)."""
 
     def __init__(
         self,
         raw: dict[str, str],
         resolved: dict[str, Any],
         issues: tuple[ConfigIssue, ...] = (),
+        *,
+        api_key_cleared_by_origin_change: bool = False,
+        api_key_origin_blocked: bool = False,
     ) -> None:
         self._raw = dict(raw)
         self._resolved = dict(resolved)
         self.issues = issues
+        self.api_key_cleared_by_origin_change = bool(api_key_cleared_by_origin_change)
+        self.api_key_origin_blocked = bool(
+            api_key_origin_blocked or api_key_cleared_by_origin_change
+        )
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._resolved.get(key, default)
@@ -454,18 +484,15 @@ class ConfigSnapshot:
         return bool(self.get("SUBTITLE_STRIP_PUNCTUATION", False))
 
     @property
+    def wrap_lines(self) -> bool:
+        return bool(self.get("SUBTITLE_WRAP_LINES", True))
+
+    @property
     def audio_prefetch_concurrency(self) -> str | int:
         val = self.get("AUDIO_PREFETCH_CONCURRENCY", "auto")
         if val == "auto":
             return "auto"
         return max(0, min(3, int(val)))
-
-    @property
-    def gpu_max_workers(self) -> str | int:
-        val = self.get("GPU_MAX_WORKERS", "auto")
-        if val == "auto":
-            return "auto"
-        return max(1, min(8, int(val)))
 
     @property
     def asr_degraded_tolerance(self) -> str:
@@ -474,11 +501,75 @@ class ConfigSnapshot:
 
     def with_overrides(self, **overrides: Any) -> ConfigSnapshot:
         merged_raw = dict(self._raw)
+        cleared_key = self.api_key_cleared_by_origin_change
+        origin_blocked = self.api_key_origin_blocked
+        url_override = overrides.get("OPENAI_COMPATIBILITY_BASE_URL")
+        explicit_key = str(overrides.get("API_KEY") or "").strip()
+        if explicit_key:
+            cleared_key = False
+            origin_blocked = False
+        else:
+            if "API_KEY" in overrides and overrides.get("API_KEY") is not None:
+                origin_blocked = True
+            if url_override is not None:
+                prev_origin = url_origin(self._raw.get("OPENAI_COMPATIBILITY_BASE_URL", ""))
+                new_url_str = str(url_override).strip()
+                new_origin = url_origin(new_url_str or DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"])
+                if prev_origin is None or new_origin is None or new_origin != prev_origin:
+                    origin_blocked = True
+                    if self._raw.get("API_KEY", "").strip():
+                        merged_raw["API_KEY"] = ""
+                        cleared_key = True
         for key, value in overrides.items():
             if value is not None:
                 merged_raw[key] = str(value)
         resolved, issues = evaluate_settings(merged_raw)
-        return ConfigSnapshot(merged_raw, resolved, issues)
+        return ConfigSnapshot(
+            merged_raw,
+            resolved,
+            issues,
+            api_key_cleared_by_origin_change=cleared_key,
+            api_key_origin_blocked=origin_blocked,
+        )
+
+
+def resolve_api_key(
+    snapshot: ConfigSnapshot,
+    *,
+    allow_env_fallback: bool = True,
+    explicit_key: str = "",
+    base_url_override: str = "",
+) -> str:
+    """Resolve the active OpenAI-compatible API key while preventing cross-origin credential reuse."""
+    explicit = str(explicit_key or "").strip()
+    if explicit:
+        return explicit
+
+    if str(base_url_override or "").strip():
+        target_origin = url_origin(normalize_base_url(base_url_override))
+        snap_origin = url_origin(snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL"))
+        if snap_origin is None or target_origin is None or target_origin != snap_origin:
+            raise AppError(
+                "API_KEY_MISSING",
+                "目标 API 地址与当前已保存配置来源不同或无法确认同源，为保护 API Key 已拒绝沿用旧凭据，请显式提供目标端点的 API Key。",
+            )
+
+    configured = snapshot.raw("API_KEY").strip()
+    if configured:
+        return configured
+
+    if snapshot.api_key_origin_blocked or snapshot.api_key_cleared_by_origin_change:
+        raise AppError(
+            "API_KEY_MISSING",
+            "目标 API 地址与当前已保存配置来源不同或无法确认同源，为保护 API Key 已拒绝沿用旧凭据，请显式提供目标端点的 API Key。",
+        )
+
+    if allow_env_fallback:
+        env_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if env_key:
+            return env_key
+
+    raise AppError("API_KEY_MISSING", "尚未填写 API Key，请在「翻译设置」中保存有效的 API Key。")
 
 
 def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple[ConfigIssue, ...]]:
@@ -634,11 +725,58 @@ class SettingsManager:
             merged = dict(DEFAULT_SETTINGS)
             merged.update(file_values)
             for key in self._process_env_keys:
+                if key == "API_KEY":
+                    continue
                 if key in os.environ:
+                    if key == "OPENAI_COMPATIBILITY_BASE_URL" and not str(os.environ[key] or "").strip():
+                        continue
                     merged[key] = os.environ[key]
 
+            env_base_raw = (
+                str(os.environ.get("OPENAI_COMPATIBILITY_BASE_URL") or "").strip()
+                if "OPENAI_COMPATIBILITY_BASE_URL" in self._process_env_keys
+                else ""
+            )
+            env_base_declared = bool(env_base_raw)
+            env_origin = url_origin(
+                env_base_raw or DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"]
+            )
+            file_base_raw = (
+                str(file_values.get("OPENAI_COMPATIBILITY_BASE_URL") or "").strip()
+                if "OPENAI_COMPATIBILITY_BASE_URL" in file_values
+                else DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"]
+            )
+            file_origin = url_origin(file_base_raw) if file_base_raw else None
+            cur_base_raw = str(merged.get("OPENAI_COMPATIBILITY_BASE_URL") or "").strip()
+            cur_origin = url_origin(cur_base_raw) if cur_base_raw else None
+
+            if env_base_declared and (
+                cur_origin is None or file_origin is None or cur_origin != file_origin
+            ):
+                # Never carry config.json's saved API_KEY onto a different env-specified origin.
+                merged["API_KEY"] = ""
+
+            file_explicitly_cleared_key = (
+                "API_KEY" in file_values and not str(file_values.get("API_KEY") or "").strip()
+            )
+            env_key_allowed = (
+                env_origin is not None
+                and cur_origin is not None
+                and cur_origin == env_origin
+                and (env_base_declared or not file_explicitly_cleared_key)
+            )
+            if env_key_allowed and "API_KEY" in self._process_env_keys and "API_KEY" in os.environ:
+                merged["API_KEY"] = os.environ["API_KEY"]
+
             resolved, issues = evaluate_settings(merged)
-            snap = ConfigSnapshot(merged, resolved, issues)
+            has_cfg_key = bool(str(merged.get("API_KEY") or "").strip())
+            origin_blocked = (not has_cfg_key) and (not env_key_allowed)
+            snap = ConfigSnapshot(
+                merged,
+                resolved,
+                issues,
+                api_key_origin_blocked=origin_blocked,
+            )
             self._snapshot = snap
             self._apply_process_environment(snap)
             return snap
@@ -651,6 +789,13 @@ class SettingsManager:
                     f"配置文件 config/config.json 格式损坏，已拒绝覆盖保存：{err}"
                 )
             next_disk = {k: v for k, v in current_disk.items() if k in SPEC_BY_KEY}
+            prev_has_base_key = "OPENAI_COMPATIBILITY_BASE_URL" in current_disk
+            prev_base_raw = (
+                str(current_disk.get("OPENAI_COMPATIBILITY_BASE_URL") or "")
+                if prev_has_base_key
+                else DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"]
+            )
+            prev_key = str(current_disk.get("API_KEY") or "").strip()
             for key, raw_val in updates.items():
                 if not _KEY_RE.match(key):
                     raise ValueError(f"非法配置项名称：{key!r}")
@@ -671,8 +816,29 @@ class SettingsManager:
                     str_val = validate_hf_endpoint(str_val)
                 next_disk[key] = str_val
 
+            cleared_api_key = False
+            explicit_new_key = str(updates.get("API_KEY") or "").strip() if "API_KEY" in updates else ""
+            if (
+                not explicit_new_key
+                and "OPENAI_COMPATIBILITY_BASE_URL" in updates
+                and updates.get("OPENAI_COMPATIBILITY_BASE_URL") is not None
+            ):
+                prev_origin = url_origin(prev_base_raw)
+                new_base_effective = (
+                    str(next_disk.get("OPENAI_COMPATIBILITY_BASE_URL") or "").strip()
+                    or DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"]
+                )
+                new_origin = url_origin(new_base_effective)
+                if prev_origin is None or new_origin is None or new_origin != prev_origin:
+                    had_active_key = bool(prev_key or self._snapshot.raw("API_KEY").strip())
+                    next_disk["API_KEY"] = ""
+                    cleared_api_key = had_active_key
+
             write_json_atomic(self.paths.config_file, next_disk)
-            return self.reload()
+            snap = self.reload()
+            if cleared_api_key:
+                snap.api_key_cleared_by_origin_change = True
+            return snap
 
     def reset(self, keys: list[str]) -> ConfigSnapshot:
         """Remove specified keys from `config/config.json` so they revert to built-in defaults."""
@@ -683,15 +849,34 @@ class SettingsManager:
                     f"配置文件 config/config.json 格式损坏，已拒绝覆盖保存：{err}"
                 )
             next_disk = {k: v for k, v in current_disk.items() if k in SPEC_BY_KEY}
+            prev_base_raw = (
+                str(current_disk.get("OPENAI_COMPATIBILITY_BASE_URL") or "")
+                if "OPENAI_COMPATIBILITY_BASE_URL" in current_disk
+                else DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"]
+            )
+            prev_key = str(current_disk.get("API_KEY") or "").strip()
+            cleaned_keys: set[str] = set()
             for raw_key in keys:
                 key = str(raw_key or "").strip()
                 if not _KEY_RE.match(key):
                     raise ValueError(f"非法配置项名称：{key!r}")
                 if key not in SPEC_BY_KEY:
                     raise ValueError(f"未知配置项：{key!r}")
+                cleaned_keys.add(key)
                 next_disk.pop(key, None)
+            cleared_api_key = False
+            if "OPENAI_COMPATIBILITY_BASE_URL" in cleaned_keys and "API_KEY" not in cleaned_keys:
+                prev_origin = url_origin(prev_base_raw)
+                default_origin = url_origin(DEFAULT_SETTINGS["OPENAI_COMPATIBILITY_BASE_URL"])
+                if prev_origin is None or prev_origin != default_origin:
+                    had_active_key = bool(prev_key or self._snapshot.raw("API_KEY").strip())
+                    next_disk["API_KEY"] = ""
+                    cleared_api_key = had_active_key
             write_json_atomic(self.paths.config_file, next_disk)
-            return self.reload()
+            snap = self.reload()
+            if cleared_api_key:
+                snap.api_key_cleared_by_origin_change = True
+            return snap
 
     def _read_config_file(self) -> tuple[dict[str, str], str]:
         cfg = self.paths.config_file

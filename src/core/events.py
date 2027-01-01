@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 class StageId(str, enum.Enum):
     QUEUED = "queued"
+    PAUSED = "paused"
     PROBING = "probing"
     EXTRACTING_AUDIO = "extracting_audio"
     CHUNKING = "chunking"
@@ -25,12 +26,14 @@ class StageId(str, enum.Enum):
     REPAIRING = "repairing"
     EXPORTING = "exporting"
     DONE = "done"
+    EXPORT_FAILED = "export_failed"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
 
 STAGE_LABELS: dict[str, str] = {
     StageId.QUEUED.value: "排队等待中",
+    StageId.PAUSED.value: "已暂停",
     StageId.PROBING.value: "读取媒体信息",
     StageId.EXTRACTING_AUDIO.value: "提取音频",
     StageId.CHUNKING.value: "音频静音切分",
@@ -41,6 +44,7 @@ STAGE_LABELS: dict[str, str] = {
     StageId.REPAIRING.value: "复译校验",
     StageId.EXPORTING.value: "导出字幕与归档",
     StageId.DONE.value: "已完成",
+    StageId.EXPORT_FAILED.value: "导出失败（可重试）",
     StageId.FAILED.value: "失败",
     StageId.CANCELLED.value: "已取消",
 }

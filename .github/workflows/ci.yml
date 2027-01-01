@@ -69,10 +69,10 @@ jobs:
           if importlib.util.find_spec(m) is not None];
           assert not banned, f'Unexpected heavy deps in uv.lock: {banned}';
           sys.path.insert(0, 'src');
-          from asr import moss_ggml_engine, moss_mel, moss_spec;
-          assert ctypes.sizeof(moss_ggml_engine.LlamaModelParams) == 80;
-          assert ctypes.sizeof(moss_ggml_engine.LlamaContextParams) == 176;
-          print('MOSS GGML runtime OK, ABI', moss_ggml_engine.PINNED_LLAMACPP_ABI_TAG,
+          from asr import moss_abi, moss_ggml_engine, moss_mel, moss_spec;
+          assert ctypes.sizeof(moss_abi.LlamaModelParams) == 80;
+          assert ctypes.sizeof(moss_abi.LlamaContextParams) == 176;
+          print('MOSS GGML runtime OK, ABI', moss_abi.PINNED_LLAMACPP_ABI_TAG,
           'repo', moss_spec.DEFAULT_ASR_MODEL_REPO)"
 
       - name: Lint Python source
@@ -104,7 +104,9 @@ jobs:
       - name: Smoke-build setup launcher executable
         run: |
           uv run --no-sync python -m PyInstaller --noconfirm --distpath tmp/ci/setup-dist --workpath tmp/ci/setup-build packaging/jav-sub-setup.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tmp/ci/setup-dist/jav-sub.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run regression tests
         run: |

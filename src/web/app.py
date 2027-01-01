@@ -13,10 +13,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.errors import AppError, OutputConflictError, redact_url_credentials
-from core.mux import VALID_MUX_MODES
-from core.hub import build_sync_http_client, start_llama_runtime_prefetch
+from app.network import list_remote_api_models, test_proxy_connectivity
+from core.errors import AppError, OutputConflictError
+from core.llama_runtime import start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
+from core.mux import VALID_MUX_MODES
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
@@ -24,14 +25,12 @@ from core.settings import (
     VALID_PROXY_PROTOCOLS,
     VALID_SUBTITLE_MODES,
     SettingsManager,
-    build_proxy_url,
     mask_secret,
     normalize_base_url,
     validate_hf_endpoint,
     validate_proxy_host,
     validate_proxy_port,
 )
-from llm.transport import fetch_available_models
 from web.runtime import WebRuntime
 from web.security import (
     MAX_BATCH_VIDEO_PATHS,
@@ -97,6 +96,7 @@ class SettingsUpdateBody(BaseModel):
     TRANSLATION_CUSTOM_GLOSSARY: str | None = None
     SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
     SUBTITLE_STRIP_PUNCTUATION: bool | None = None
+    SUBTITLE_WRAP_LINES: bool | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
@@ -136,6 +136,11 @@ def _state_headers(epoch: int, revision: int) -> dict[str, str]:
         "X-Jobs-Revision": str(revision),
         "Cache-Control": "no-store",
     }
+
+
+def _apply_state_headers(response: Response, epoch: int, revision: int) -> None:
+    for k, v in _state_headers(epoch, revision).items():
+        response.headers[k] = v
 
 
 def create_app(
@@ -197,6 +202,8 @@ def create_app(
             "GIT_WORKTREE": 409,
             "API_KEY_MISSING": 400,
             "MODEL_NAME_MISSING": 400,
+            "INVALID_PROXY": 400,
+            "PROXY_NOT_CONFIGURED": 400,
             "MODELS_FETCH_FAILED": 502,
             "MODELS_INVALID_RESPONSE": 502,
             "INVALID_MODE": 400,
@@ -212,7 +219,9 @@ def create_app(
             "MUX_UNSUPPORTED_SOURCE": 400,
             "SOURCE_VIDEO_MISSING": 404,
             "INSUFFICIENT_DISK_SPACE": 400,
+            "INVALID_ARGS": 400,
             "INVALID_OUTPUT_PATH": 400,
+            "GPU_VRAM_BELOW_MINIMUM": 400,
             "OUTPUT_CONFLICT": 409,
             "CUDA_FATAL": 409,
         }
@@ -226,27 +235,29 @@ def create_app(
     @app.get("/api/config")
     async def get_config() -> dict[str, Any]:
         r = rt()
-        snap = r.settings.current()
-        return {
-            "version": read_app_version(r.paths.root),
-            "epoch": r.store.epoch,
-            "revision": r.store.current_revision(),
-            "file_error": r.settings.file_error,
-            "issues": [
-                {"key": i.key, "raw": i.raw_value, "message": i.message}
-                for i in snap.issues
-            ],
-            "recent_logs": r.event_bus.recent_logs(),
-        }
 
-    @app.get("/api/settings")
-    async def get_settings() -> dict[str, Any]:
-        r = rt()
+        def _build() -> dict[str, Any]:
+            snap = r.settings.current()
+            return {
+                "version": read_app_version(r.paths.root),
+                "epoch": r.store.epoch,
+                "revision": r.store.current_revision(),
+                "file_error": r.settings.file_error,
+                "issues": [
+                    {"key": i.key, "raw": i.raw_value, "message": i.message}
+                    for i in snap.issues
+                ],
+                "recent_logs": r.event_bus.recent_logs(),
+            }
+
+        return await asyncio.to_thread(_build)
+
+    def _serialize_settings(r: WebRuntime, *, api_key_cleared: bool = False) -> dict[str, Any]:
         snap = r.settings.current()
         host = snap.raw("PROXY_HOST").strip()
         port = snap.raw("PROXY_PORT").strip()
         api_key = snap.raw("API_KEY").strip()
-        return {
+        payload: dict[str, Any] = {
             "translation_backend": snap.translation_backend,
             "has_api_key": bool(api_key),
             "api_key_preview": mask_secret(api_key),
@@ -260,6 +271,7 @@ def create_app(
             "custom_glossary": snap.glossary,
             "filter_vocalisations": snap.filter_vocalisations,
             "strip_punctuation": snap.strip_punctuation,
+            "wrap_lines": snap.wrap_lines,
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
@@ -267,6 +279,13 @@ def create_app(
             "cn_mirror_enabled": snap.cn_mirror_enabled,
             "hf_endpoint": snap.raw("HF_ENDPOINT"),
         }
+        if api_key_cleared:
+            payload["api_key_cleared"] = True
+        return payload
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return _serialize_settings(rt())
 
     @app.post("/api/settings")
     async def post_settings(body: SettingsUpdateBody) -> dict[str, Any]:
@@ -316,6 +335,8 @@ def create_app(
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
         if body.SUBTITLE_STRIP_PUNCTUATION is not None:
             updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
+        if body.SUBTITLE_WRAP_LINES is not None:
+            updates["SUBTITLE_WRAP_LINES"] = "1" if body.SUBTITLE_WRAP_LINES else "0"
         if body.CN_MIRROR_ENABLED is not None:
             updates["CN_MIRROR_ENABLED"] = "1" if body.CN_MIRROR_ENABLED else "0"
 
@@ -350,18 +371,14 @@ def create_app(
         if disallowed:
             raise HTTPException(400, f"不允许通过网页修改配置项：{sorted(disallowed)}")
         if not updates:
-            return await get_settings()
+            return _serialize_settings(r)
 
         try:
             new_snap = await asyncio.to_thread(r.save_settings_guarded, updates)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-        if prev_snap.translation_backend == "llamacpp" and new_snap.translation_backend != "llamacpp":
-            gpu_snap = r.gpu.status_snapshot()
-            if not (gpu_snap["busy"] and gpu_snap["owner"] == "llm"):
-                await asyncio.to_thread(r.runner.llama_server.shutdown)
-        elif new_snap.translation_backend == "llamacpp":
+        if start_background_probes and new_snap.translation_backend == "llamacpp":
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
         await asyncio.to_thread(
@@ -370,64 +387,43 @@ def create_app(
             max_sync_hash_bytes=64 * 1024 * 1024,
             emit=True,
         )
-        return await get_settings()
+        return _serialize_settings(
+            r, api_key_cleared=bool(new_snap.api_key_cleared_by_origin_change)
+        )
 
     @app.post("/api/proxy/test")
     async def test_proxy(body: ProxyTestBody) -> dict[str, Any]:
         r = rt()
-        proto = body.protocol.strip().lower()
-        if proto not in VALID_PROXY_PROTOCOLS:
-            raise HTTPException(400, f"不支持的代理协议：{proto}")
-        try:
-            host = validate_proxy_host(body.host)
-            port = validate_proxy_port(body.port)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        if not host or not port:
-            raise HTTPException(400, "请先完整填写代理地址与端口")
-
-        probe_snap = r.settings.current().with_overrides(
-            PROXY_PROTOCOL=proto,
-            PROXY_HOST=host,
-            PROXY_PORT=port,
+        res = await asyncio.to_thread(
+            test_proxy_connectivity,
+            r.settings.current(),
+            protocol=body.protocol,
+            host=body.host,
+            port=body.port,
         )
-        probe_url = probe_snap.hf_endpoint + "/api/whoami-v2"
-        proxy_url = build_proxy_url(proto, host, port)
-
-        def _probe() -> tuple[bool, str]:
-            import time
-
-            t0 = time.perf_counter()
-            try:
-                with build_sync_http_client(probe_snap, timeout_s=12.0, proxy_override=proxy_url) as client:
-                    resp = client.get(probe_url)
-                    # 200 or 401 on /api/whoami-v2 both prove TLS + HTTP reachability to HuggingFace.
-                    if resp.status_code in (200, 401):
-                        ms = int((time.perf_counter() - t0) * 1000)
-                        return (True, f"连接成功 ({ms} ms)")
-                    return (False, f"远端返回 HTTP {resp.status_code}")
-            except Exception as exc:
-                return (False, redact_url_credentials(str(exc))[:180])
-
-        ok, detail = await asyncio.to_thread(_probe)
-        if ok:
+        if res["ok"]:
             try:
                 await asyncio.to_thread(
                     r.save_settings_guarded,
-                    {"PROXY_PROTOCOL": proto, "PROXY_HOST": host, "PROXY_PORT": port},
+                    {
+                        "PROXY_PROTOCOL": res["protocol"],
+                        "PROXY_HOST": res["host"],
+                        "PROXY_PORT": res["port"],
+                    },
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
-        return {"ok": ok, "proxy": proxy_url, "message": detail}
+        return {"ok": res["ok"], "proxy": res["proxy"], "message": res["message"]}
 
     @app.get("/api/models")
     async def get_models(base_url: str = Query(default="")) -> dict[str, Any]:
         snap = rt().settings.current()
         try:
-            models = await asyncio.to_thread(
-                fetch_available_models,
+            _safe_base, models = await asyncio.to_thread(
+                list_remote_api_models,
                 snap,
                 base_url_override=base_url,
+                allow_env_key=False,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -445,22 +441,19 @@ def create_app(
     async def list_jobs(response: Response) -> dict[str, Any]:
         r = rt()
         jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
-        for k, v in _state_headers(epoch, rev).items():
-            response.headers[k] = v
+        _apply_state_headers(response, epoch, rev)
         return {"jobs": jobs, "pausing": r.is_pausing(), "epoch": epoch, "revision": rev}
 
     @app.post("/api/jobs/pause-all")
     async def pause_all_jobs(response: Response) -> dict[str, Any]:
         res = await asyncio.to_thread(rt().pause_all_jobs)
-        for k, v in _state_headers(res["epoch"], res["revision"]).items():
-            response.headers[k] = v
+        _apply_state_headers(response, res["epoch"], res["revision"])
         return res
 
     @app.post("/api/jobs/resume-all")
     async def resume_all_jobs(response: Response) -> dict[str, Any]:
         res = await asyncio.to_thread(rt().resume_all_jobs)
-        for k, v in _state_headers(res["epoch"], res["revision"]).items():
-            response.headers[k] = v
+        _apply_state_headers(response, res["epoch"], res["revision"])
         return res
 
     def _resolve_batch_inputs(raw_paths: list[str], raw_output_dir: str) -> tuple[list[Path], str]:
@@ -515,15 +508,13 @@ def create_app(
             res = await asyncio.to_thread(_run_submit)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
-            response.headers[k] = v
+        _apply_state_headers(response, int(res["epoch"]), int(res["revision"]))
         return res
 
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str, response: Response) -> dict[str, Any]:
         job, is_tomb, epoch, rev = await asyncio.to_thread(rt().store.get_job, job_id)
-        for k, v in _state_headers(epoch, rev).items():
-            response.headers[k] = v
+        _apply_state_headers(response, epoch, rev)
         if job is not None:
             return job
         if is_tomb:
@@ -533,8 +524,7 @@ def create_app(
     @app.get("/api/jobs/{job_id}/subtitles")
     async def get_job_subtitles(job_id: str, response: Response) -> dict[str, Any]:
         payload, is_tomb, epoch, rev = await asyncio.to_thread(rt().get_job_subtitles, job_id)
-        for k, v in _state_headers(epoch, rev).items():
-            response.headers[k] = v
+        _apply_state_headers(response, epoch, rev)
         if payload is not None:
             return payload
         if is_tomb:
@@ -547,8 +537,7 @@ def create_app(
             res = await asyncio.to_thread(rt().cancel_or_delete_job, job_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        for k, v in _state_headers(res["epoch"], res["revision"]).items():
-            response.headers[k] = v
+        _apply_state_headers(response, res["epoch"], res["revision"])
         if res["action"] == "missing":
             raise HTTPException(404, "找不到该任务")
         return res
@@ -557,8 +546,7 @@ def create_app(
     async def clear_finished_jobs(response: Response) -> dict[str, Any]:
         r = rt()
         removed, rev = await asyncio.to_thread(r.clear_finished)
-        for k, v in _state_headers(r.store.epoch, rev).items():
-            response.headers[k] = v
+        _apply_state_headers(response, r.store.epoch, rev)
         return {"removed": removed, "epoch": r.store.epoch, "revision": rev}
 
     @app.post("/api/jobs/{job_id}/move-next")
@@ -570,8 +558,7 @@ def create_app(
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        for k, v in _state_headers(r.store.epoch, int(updated["revision"])).items():
-            response.headers[k] = v
+        _apply_state_headers(response, r.store.epoch, int(updated["revision"]))
         return updated
 
     @app.post("/api/jobs/retry-failed")
@@ -584,8 +571,7 @@ def create_app(
             raise HTTPException(400, f"无效的字幕输出模式：{req_mode}")
         r = rt()
         res = await asyncio.to_thread(r.retry_failed_jobs, mode=req_mode)
-        for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
-            response.headers[k] = v
+        _apply_state_headers(response, int(res["epoch"]), int(res["revision"]))
         return res
 
     @app.post("/api/jobs/{job_id}/retry")
@@ -604,17 +590,16 @@ def create_app(
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        for k, v in _state_headers(r.store.epoch, int(updated["revision"])).items():
-            response.headers[k] = v
+        _apply_state_headers(response, r.store.epoch, int(updated["revision"]))
         return updated
 
     @app.post("/api/jobs/{job_id}/reexport")
-    async def reexport_job(job_id: str, body: ReexportJobBody) -> dict[str, Any]:
+    async def reexport_job(job_id: str, body: ReexportJobBody, response: Response) -> dict[str, Any]:
         if body.mode not in VALID_SUBTITLE_MODES:
             raise HTTPException(400, f"无效的字幕输出模式：{body.mode}")
         r = rt()
         try:
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 r.reexport_job,
                 job_id,
                 mode=body.mode,
@@ -624,6 +609,8 @@ def create_app(
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        _apply_state_headers(response, int(res["epoch"]), int(res["revision"]))
+        return res
 
     @app.get("/api/mux/status")
     async def get_mux_status() -> dict[str, Any]:
@@ -664,8 +651,7 @@ def create_app(
             raise HTTPException(404, "找不到该任务") from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        for k, v in _state_headers(int(res["epoch"]), int(res["revision"])).items():
-            response.headers[k] = v
+        _apply_state_headers(response, int(res["epoch"]), int(res["revision"]))
         return res
 
     @app.get("/api/gpu-state")
@@ -703,7 +689,7 @@ def create_app(
 
     @app.post("/api/open-video")
     async def api_open_video(body: JobActionBody) -> dict[str, Any]:
-        job, _, _, _ = rt().store.get_job(body.job_id)
+        job, _, _, _ = await asyncio.to_thread(rt().store.get_job, body.job_id)
         if job is None:
             raise HTTPException(404, "找不到对应任务")
         vpath = Path(job["video_path"])
@@ -719,7 +705,7 @@ def create_app(
 
     @app.post("/api/open-folder")
     async def api_open_folder(body: JobActionBody) -> dict[str, Any]:
-        job, _, _, _ = rt().store.get_job(body.job_id)
+        job, _, _, _ = await asyncio.to_thread(rt().store.get_job, body.job_id)
         if job is None:
             raise HTTPException(404, "找不到对应任务")
         no_exported_srt = job.get("status") == "done" and job.get("subtitle_cue_count") == 0
@@ -750,7 +736,7 @@ def create_app(
 
     @app.post("/api/update/start")
     async def api_update_start() -> dict[str, Any]:
-        return rt().start_software_update()
+        return await asyncio.to_thread(rt().start_software_update)
 
     @app.post("/api/update/cancel")
     async def api_update_cancel() -> dict[str, Any]:
@@ -788,7 +774,7 @@ def create_app(
 
     @app.post("/api/model-update/start")
     async def api_model_update_start() -> dict[str, Any]:
-        return rt().start_model_update()
+        return await asyncio.to_thread(rt().start_model_update)
 
     @app.post("/api/model-update/cancel")
     async def api_model_update_cancel() -> dict[str, Any]:
@@ -807,7 +793,9 @@ def create_app(
     @app.post("/api/storage/clean")
     async def api_storage_clean(body: StorageCleanBody) -> dict[str, Any]:
         try:
-            return rt().start_storage_cleanup(body.categories, body.model_item_ids)
+            return await asyncio.to_thread(
+                rt().start_storage_cleanup, body.categories, body.model_item_ids
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -828,11 +816,13 @@ def create_app(
     @app.get("/api/events")
     async def api_events(request: Request) -> StreamingResponse:
         r = rt()
-        loop = asyncio.get_running_loop()
-        queue, unsubscribe = r.event_bus.subscribe_async(loop)
 
         async def _stream():
+            loop = asyncio.get_running_loop()
+            queue, unsubscribe = r.event_bus.subscribe_async(loop)
             try:
+                if r.is_closed():
+                    return
                 jobs, epoch, rev = await asyncio.to_thread(r.store.list_jobs)
                 model_update_state = await asyncio.to_thread(r.model_updater.status, refresh=True)
                 init_payload = {
@@ -849,13 +839,17 @@ def create_app(
                 }
                 yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
 
-                while True:
+                while not r.is_closed():
                     if await request.is_disconnected():
                         break
                     try:
                         item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if item.get("kind") == "shutdown":
+                            break
                         yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
+                        if r.is_closed():
+                            break
                         yield ": keepalive\n\n"
             finally:
                 unsubscribe()

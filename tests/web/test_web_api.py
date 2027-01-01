@@ -173,8 +173,8 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
                 lambda ev: seen_gpu.append(ev.to_dict()) if ev.kind == "gpu" else None
             )
             try:
-                app.state.runtime.gpu.set_llm_draining(True)
-                app.state.runtime.gpu.set_llm_draining(False)
+                app.state.runtime.gpu.slot(0).set_llm_draining(True)
+                app.state.runtime.gpu.slot(0).set_llm_draining(False)
             finally:
                 unsub_gpu()
             assert len(seen_gpu) == 2 and seen_gpu[0]["gpu"]["draining"] is True and seen_gpu[1]["gpu"]["draining"] is False
@@ -242,6 +242,19 @@ def test_web_api_settings_readiness_and_job_routes_over_asgi(tmp_path: Path) -> 
             )
             assert r_punct_off.status_code == 200
             assert r_punct_off.json()["strip_punctuation"] is False
+            assert r_punct_off.json()["wrap_lines"] is True
+            r_wrap_off = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_WRAP_LINES": False},
+            )
+            assert r_wrap_off.status_code == 200
+            assert r_wrap_off.json()["wrap_lines"] is False
+            r_wrap_on = await client.post(
+                "/api/settings",
+                json={"SUBTITLE_WRAP_LINES": True},
+            )
+            assert r_wrap_on.status_code == 200
+            assert r_wrap_on.json()["wrap_lines"] is True
 
             # In OpenAI mode, local Hy-MT3 model is no longer required.
             r_req2 = await client.get("/api/model-requirements?probe_cuda=false")
@@ -407,10 +420,9 @@ def test_web_api_pause_resume_move_next_and_update_block(tmp_path: Path, monkeyp
             # A running job owned by another instance reports remote_running with a user-facing hint instead of pausing silently.
             from core.store import NewJobRequest
 
-            with rt._queue_cv:
+            with rt._mutation_lock:
                 rt._closed = True
-                rt._queue_cv.notify_all()
-            rt._worker_thread.join(timeout=2.0)
+            rt._dispatcher.stop(wait=True, timeout_s=2.0)
             rem_ids, _, _ = rt.store.submit_batch(
                 [NewJobRequest(video_path=videos[0], output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")]
             )
@@ -614,9 +626,9 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
             assert (paused_tmp / "audio.wav").is_file()
             assert (paused_gen_dir / "manifest.json").is_file()
 
-            # Mutual exclusion while _storage_cleaning is active: block submit, resume, updates, and concurrent clean.
-            with rt._queue_cv:
-                rt._storage_cleaning = True
+            # Mutual exclusion while storage cleanup is active: block submit, resume, updates, and concurrent clean.
+            with rt._mutation_lock:
+                rt.storage_ctrl.is_cleaning = True
             try:
                 assert (
                     await client.post("/api/jobs", json={"video_paths": [str(v_done)], "mode": "ja_only"})
@@ -628,15 +640,14 @@ def test_storage_api_cleanup_paused_protection_and_mutual_exclusion(tmp_path: Pa
                     await client.post("/api/storage/clean", json={"categories": ["temp_and_uv"]})
                 ).status_code == 409
             finally:
-                with rt._queue_cv:
-                    rt._storage_cleaning = False
-                    rt._queue_cv.notify_all()
+                with rt._mutation_lock:
+                    rt.storage_ctrl.is_cleaning = False
+                    rt._notify_dispatcher()
 
             # Inflight (queued) job blocks cleanup with HTTP 409.
-            with rt._queue_cv:
+            with rt._mutation_lock:
                 rt._closed = True
-                rt._queue_cv.notify_all()
-            rt._worker_thread.join(timeout=2.0)
+            rt._dispatcher.stop(wait=True, timeout_s=2.0)
             rt.store.submit_batch(
                 [NewJobRequest(video_path=v_done, output_dir="", mode="ja_only", target_lang="简体中文", backend="llamacpp")],
                 paused=False,
@@ -872,16 +883,15 @@ def test_web_api_preflight_conflict_strategies_reexport_retranslate_and_srt_impo
             assert Path(r_y_rt.json()["job"]["output_path"]).name == "sample-y.zh.1.srt"
 
             # Storage cleanup mutual exclusion blocks reexport with 409.
-            with rt._queue_cv:
-                rt._storage_cleaning = True
+            with rt._mutation_lock:
+                rt.storage_ctrl.is_cleaning = True
             try:
                 assert (
                     await client.post(f"/api/jobs/{y_id}/reexport", json={"mode": "zh", "output_dir": ""})
                 ).status_code == 409
             finally:
-                with rt._queue_cv:
-                    rt._storage_cleaning = False
-                    rt._queue_cv.notify_all()
+                with rt._mutation_lock:
+                    rt.storage_ctrl.is_cleaning = False
 
     try:
         asyncio.run(_scenario())
@@ -1064,24 +1074,23 @@ def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> Non
             assert any(item["job_id"] == jid and item["generation_id"] == orig_gen_id for item in init_event["jobs"])
 
             # 5. Storage cleanup mutual exclusion works in both directions.
-            with rt._queue_cv:
-                rt._storage_cleaning = True
+            with rt._mutation_lock:
+                rt.storage_ctrl.is_cleaning = True
             try:
                 r_clean_busy = await client.get(f"/api/jobs/{jid}/subtitles")
                 assert r_clean_busy.status_code == 409
                 assert r_clean_busy.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
             finally:
-                with rt._queue_cv:
-                    rt._storage_cleaning = False
-                    rt._queue_cv.notify_all()
+                with rt._mutation_lock:
+                    rt.storage_ctrl.is_cleaning = False
 
-            with rt._queue_cv:
+            with rt._mutation_lock:
                 rt._archive_reads_inflight = 1
             try:
                 can_clean, reason = rt._can_start_storage_cleanup_locked()
                 assert can_clean is False and "归档" in reason
             finally:
-                with rt._queue_cv:
+                with rt._mutation_lock:
                     rt._archive_reads_inflight = 0
 
             # 6. Integrity & structural checks on tampered/malformed archives all return 409 CORRUPT_GENERATION.
@@ -1210,7 +1219,7 @@ def test_web_api_job_subtitles_and_generation_id_contract(tmp_path: Path) -> Non
 def test_web_api_model_requirements_reports_amd_vulkan_backend(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from core import hub as hub_mod
+    from core import llama_runtime as rt_mod
     from core.gpu import GpuDeviceInfo
 
     ws = WorkspacePaths(tmp_path / "web_amd_ws")
@@ -1223,7 +1232,7 @@ def test_web_api_model_requirements_reports_amd_vulkan_backend(
         backend="vulkan",
         vendor="amd",
     )
-    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [amd_8g])
+    monkeypatch.setattr(rt_mod, "probe_gpus", lambda _s=None: [amd_8g])
 
     app = create_app(paths=ws, start_background_probes=False, start_worker=False)
 
@@ -1658,14 +1667,14 @@ def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
             assert r_bad_hf.status_code == 400
 
             # 3. Settings writes are blocked with 409 while storage cleanup is active.
-            rt._storage_cleaning = True
+            rt.storage_ctrl.is_cleaning = True
             try:
                 r_busy = await client.post("/api/settings", json={"TARGET_LANG": "English"})
                 assert r_busy.status_code == 409 and r_busy.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
                 r_auto = await client.post("/api/update/auto-check", json={"enabled": False})
                 assert r_auto.status_code == 409 and r_auto.json()["code"] == "STORAGE_CLEANUP_IN_PROGRESS"
             finally:
-                rt._storage_cleaning = False
+                rt.storage_ctrl.is_cleaning = False
 
             # 4. MKV mux rejects while software or model update is running.
             monkeypatch.setattr(rt.updater, "is_updating", lambda: True)

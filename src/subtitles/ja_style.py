@@ -160,6 +160,7 @@ def format_ja_cue(
     line_max_units: float = 13.0,
     strip_punctuation: bool = False,
     source_lang: str = "",
+    wrap_lines: bool = True,
 ) -> str:
     ja_source = is_default_japanese_source(source_lang)
     norm_fn = normalize_ja_subtitle_text if ja_source else _normalize_generic_source_text
@@ -174,4 +175,4 @@ def format_ja_cue(
     normalized = norm_fn(text)
     if strip_punctuation:
         normalized = strip_subtitle_punctuation(normalized)
-    return wrap_ja_subtitle_text(normalized, line_max_units=eff_max_units)
+    return wrap_ja_subtitle_text(normalized, line_max_units=(eff_max_units if wrap_lines else 0.0))

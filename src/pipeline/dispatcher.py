@@ -170,25 +170,14 @@ class JobDispatcher:
     def thread(self) -> threading.Thread | None:
         return self._thread
 
-    @property
-    def slots(self) -> tuple[DispatchSlot, ...]:
-        return tuple(self._slots)
-
     def notify(self) -> None:
         with self._cv:
             self._cv.notify_all()
 
-    def reset_isolated_slots(self) -> None:
-        with self._cv:
-            for slot in self._slots:
-                slot.isolated = False
-                slot.isolated_reason = ""
-            self._all_isolated_notified = False
-            self._cv.notify_all()
-
     @property
     def all_slots_isolated(self) -> bool:
-        return all(slot.isolated for slot in self._slots)
+        with self._cv:
+            return all(slot.isolated for slot in self._slots)
 
     def start(self) -> threading.Thread:
         with self._cv:
@@ -250,11 +239,13 @@ class JobDispatcher:
             fatal_reason = _fatal_slot_error_reason(result, error)
             should_isolate = False
             healthy_others = 0
-            if fatal_reason and not slot.isolated:
-                slot.isolated = True
-                slot.isolated_reason = fatal_reason
-                should_isolate = True
-                healthy_others = sum(1 for other in self._slots if not other.isolated)
+            if fatal_reason:
+                with self._cv:
+                    if not slot.isolated:
+                        slot.isolated = True
+                        slot.isolated_reason = fatal_reason
+                        should_isolate = True
+                        healthy_others = sum(1 for other in self._slots if not other.isolated)
 
             if slot.lock_guard is not None:
                 try:

@@ -1,5 +1,6 @@
 # Local configuration and Python environments
 /config/
+/dev/
 .env
 .env.*
 .venv/

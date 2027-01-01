@@ -173,9 +173,10 @@ BACKCHANNEL_UN_RE: re.Pattern[str] = re.compile(
 # forming a same-speaker pure run of length >= MIN_PURE_BACKCHANNEL_RUN_CUES.
 BACKCHANNEL_E_RE: re.Pattern[str] = re.compile(r"^[えぇ]+ー*っ*$")
 
-_RUN_ELIGIBLE_CLASSES: frozenset[VocalisationClass] = frozenset(
+RUN_ELIGIBLE_CLASSES: frozenset[VocalisationClass] = frozenset(
     {"moan_core", "moan_o", "un", "e"}
 )
+_RUN_ELIGIBLE_CLASSES = RUN_ELIGIBLE_CLASSES
 _EXPLICIT_MOAN_CLASSES: frozenset[VocalisationClass] = frozenset(
     {"moan_core", "moan_o"}
 )

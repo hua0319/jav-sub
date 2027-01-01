@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import threading
 import time
 from typing import Any
@@ -19,7 +18,7 @@ from core.errors import (
     redact_sensitive_text,
 )
 from core.hub import build_async_http_client, build_sync_http_client
-from core.settings import ConfigSnapshot, normalize_base_url
+from core.settings import ConfigSnapshot, normalize_base_url, resolve_api_key
 
 _CONTEXT_OVERFLOW_TOKENS = (
     "context_length_exceeded",
@@ -40,6 +39,10 @@ _POLICY_REFUSAL_TOKENS = (
 
 class ResponseTruncatedError(RuntimeError):
     """Raised when an LLM output hits length / context truncation."""
+
+    def __init__(self, message: str, *, context_overflow: bool = False) -> None:
+        super().__init__(message)
+        self.context_overflow = bool(context_overflow)
 
 
 def run_async_cancellable(
@@ -169,9 +172,7 @@ def call_openai_chat(
     snapshot: ConfigSnapshot,
     cancel_event: threading.Event | None = None,
 ) -> str:
-    api_key = snapshot.raw("API_KEY").strip() or os.getenv("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        raise AppError("API_KEY_MISSING", "尚未填写 API Key，请在「翻译设置」中保存有效的 API Key。")
+    api_key = resolve_api_key(snapshot, allow_env_fallback=True)
 
     base_url = normalize_base_url(snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL"))
     endpoint = _resolve_openai_endpoint(base_url, "chat/completions")
@@ -209,7 +210,7 @@ def call_openai_chat(
                         f"API 服务商内容策略拦截了请求（HTTP {resp.status_code}），建议更换无审查模型或使用本地翻译。",
                     )
                 if resp.status_code == 400 and any(tok in lower_err for tok in _CONTEXT_OVERFLOW_TOKENS):
-                    raise ResponseTruncatedError("API 请求超出模型上下文窗口")
+                    raise ResponseTruncatedError("API 请求超出模型上下文窗口", context_overflow=True)
                 resp.raise_for_status()
             return _extract_chat_completion_text(resp.json(), extra_secrets=(api_key,))
 
@@ -293,9 +294,12 @@ def fetch_available_models(
     api_key_override: str = "",
     base_url_override: str = "",
 ) -> list[str]:
-    api_key = api_key_override.strip() or snapshot.raw("API_KEY").strip()
-    if not api_key:
-        raise AppError("API_KEY_MISSING", "请先填写 API Key")
+    api_key = resolve_api_key(
+        snapshot,
+        allow_env_fallback=False,
+        explicit_key=api_key_override,
+        base_url_override=base_url_override,
+    )
     raw_base = base_url_override.strip() or snapshot.raw("OPENAI_COMPATIBILITY_BASE_URL")
     base_url = normalize_base_url(raw_base)
     models_base = (
